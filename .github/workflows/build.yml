@@ -17,6 +17,8 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
+    outputs:
+      ad_hoc: ${{ steps.ad_hoc.outcome == 'success' }}
     defaults:
       run:
         shell: bash
@@ -30,14 +32,18 @@ jobs:
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -p 'test_*.py' -v
 
-      - name: Check that the tag matches the app version
+      - name: Validate the tag and select release signing
+        id: release_config
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          USE_DEVELOPER_ID: ${{ secrets.MACOS_CERTIFICATE_BASE64 != '' }}
         run: |
           version=$(python -c 'import runpy; print(runpy.run_path("macos/build_app.py")["APP_VERSION"])')
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match APP_VERSION $version in macos/build_app.py"
             exit 1
           fi
+          printf 'use_developer_id=%s\n' "$USE_DEVELOPER_ID" >> "$GITHUB_OUTPUT"
 
       - name: Cache the Python.org installer
         uses: actions/cache@v4
@@ -46,12 +52,13 @@ jobs:
           key: python-org-${{ hashFiles('macos/build_app.py') }}
           restore-keys: python-org-
 
-      - name: Build a development disk image
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+      - name: Build a disk image with an ad hoc signed app
+        id: ad_hoc
+        if: steps.release_config.outputs.use_developer_id != 'true'
         run: /usr/bin/python3 -B macos/build_app.py
 
       - name: Build a Developer ID signed disk image
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.release_config.outputs.use_developer_id == 'true'
         env:
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -86,7 +93,7 @@ jobs:
           /usr/bin/python3 -B macos/build_app.py --signing-identity "$identity"
 
       - name: Notarize and verify the release disk image
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.release_config.outputs.use_developer_id == 'true'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -141,8 +148,26 @@ jobs:
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          AD_HOC: ${{ needs.build.outputs.ad_hoc }}
         run: |
+          notes_args=()
+          if [[ "$AD_HOC" == true ]]; then
+            notes_file="$RUNNER_TEMP/claude-copilot-release-notes.md"
+            cat > "$notes_file" <<'EOF'
+          ## macOS 首次启动
+
+          此 DMG 内的 App 使用 ad hoc 签名，未经 Apple 公证。macOS 可能会在首次启动时拦截。
+
+          1. 打开 DMG，将 **Claude Copilot** 拖到「应用程序」，然后从「应用程序」尝试启动。
+          2. 如果被拦截，先确认下载来源可信、文件未被篡改，再打开 **系统设置 → 隐私与安全性**。
+          3. 在「安全性」中点击 **仍要打开（Open Anyway）**，按系统提示确认。此后可直接双击启动。
+
+          [Apple 支持：在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
+          EOF
+            notes_args=(--notes-file "$notes_file")
+          fi
+
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "Claude Copilot ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+            --generate-notes "${notes_args[@]}"
