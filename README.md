@@ -32,6 +32,7 @@ macos/                        macOS 原生代码与打包
   copilot_transport.m         网络请求辅助程序
   manage_install.swift        本地安装辅助程序
   ClaudeCopilot.icns          应用图标
+  make_icon.swift             生成应用图标（swift macos/make_icon.swift）
   build_app.py                构建 .app 与 DMG
 scripts/
   run-from-source.command     从源码运行
