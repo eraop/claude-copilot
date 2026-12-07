@@ -1,0 +1,21 @@
+:root {
+  --cc-accent: #D77757;
+  --cc-accent-text: #FFFFFF;
+  --cc-accent-outline: #F79A75;
+  --cc-background: #141413;
+  --cc-surface: #1F1D1B;
+  --cc-input: #1D1B19;
+  --cc-border: #4A4642;
+  --cc-card-border: #312D2A;
+  --cc-text: #F9F0E6;
+  --cc-text-muted: #C0BBB7;
+  --cc-text-dim: #8A847E;
+  --cc-success: #7FB77E;
+  --cc-error: #F07A6A;
+  --cc-disabled-surface: #24211F;
+  --cc-disabled-border: #2F2B28;
+  --cc-disabled-text: #6F6964;
+  --cc-danger-surface: #2A1F1C;
+  --cc-danger-border: #5A3A32;
+  --cc-danger-text: #F3B3A2;
+}

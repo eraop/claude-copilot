@@ -1,0 +1,57 @@
+# Local tooling
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+
+# Credentials and private keys
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+.envrc
+.netrc
+copilot-token
+.copilot-token-*
+.credentials.json
+credentials.json
+secrets.json
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.ppk
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+
+# Local Claude profiles and gateway exports
+Claude Copilot Gateway*.json
+claude_desktop_config.json
+Claude-3p/
+.claude.json
+**/.claude/settings.local.json
+**/claude-copilot-*/settings.json
+/settings.json
+.claude-gateway-*
+.claude-copilot-sync-*.tmp
+*.mobileconfig
+/exports/
+/outputs/**/*.json
+
+# Logs and packaged builds
+logs/
+*.log
+*.log.*
+*.app/
+*.dmg
+*.pkg
+/work/macos/python-expanded/
+/work/macos/stage/
+/work/macos/install-mount.*/
+/work/macos/pre-install-backup.*/
+/work/macos/swift-cache/
+/work/macos/manage_install

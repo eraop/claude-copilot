@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""Local control panel for the Claude Copilot gateway."""
+
+from dataclasses import asdict
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+import uuid
+
+import claude_copilot as gateway
+from claude_copilot_desktop import DesktopProfileRequired, DesktopSyncError, sync_desktop_effort
+import claude_copilot_token as token_store
+
+try:
+    from _claude_copilot_native import apply_window_appearance, claude_desktop_running, quit_claude_desktop
+except ImportError:
+    apply_window_appearance = None
+    claude_desktop_running = None
+    quit_claude_desktop = None
+
+
+CORE = Path(gateway.__file__).resolve()
+AUTO_MODEL = "Auto"
+AUTO_EFFORT = "Auto"
+EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max"}
+EFFORT_VALUES = {label: value for value, label in EFFORT_LABELS.items()}
+WINDOW_WIDTH = 756
+WINDOW_HEIGHT = 374
+CONTENT_LEFT = 40
+CONTENT_RIGHT = 716
+CARD_LEFT = 488
+CARD_TOP = 76
+CARD_BOTTOM = 352
+FORM_WIDTH = CARD_LEFT - 22 - CONTENT_LEFT
+ASSETS = Path(__file__).with_name("assets")
+PALETTE = dict(re.findall(r"--cc-([a-z-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;",
+                          (ASSETS / "palette.css").read_text(encoding="utf-8")))
+BG = PALETTE["background"]
+PANEL = PALETTE["surface"]
+FIELD = PALETTE["input"]
+INK = PALETTE["text"]
+MUTED = PALETTE["text-muted"]
+LINE = PALETTE["border"]
+ACCENT = PALETTE["accent-outline"]
+PRIMARY = PALETTE["accent"]
+PRIMARY_INK = PALETTE["accent-text"]
+DIM = PALETTE["text-dim"]
+SUCCESS = PALETTE["success"]
+ERROR = PALETTE["error"]
+CARD_LINE = PALETTE["card-border"]
+OFF_INK = PALETTE["disabled-text"]
+OFF = (PALETTE["disabled-surface"], PALETTE["disabled-border"])
+DANGER = (PALETTE["danger-surface"], PALETTE["danger-border"])
+DANGER_INK = PALETTE["danger-text"]
+FONT = "Avenir Next"
+TEXT_SIZE = 11
+BUTTON_HEIGHT = 34
+SYNC_DESKTOP_LABEL = "Sync Effort and Reopen Claude Code"
+
+
+def rgb(color):
+    return bytes.fromhex(color[1:])
+
+
+def blend(bottom, top, amount):
+    return bytes(round(start + (end - start) * amount) for start, end in zip(bottom, top))
+
+
+def blend_color(bottom, top, amount):
+    return "#" + blend(rgb(bottom), rgb(top), amount).hex()
+
+
+SELECTION = blend_color(FIELD, PRIMARY, 0.30)
+DISABLED_LINE = blend_color(LINE, PANEL, 0.24)
+
+
+def find_claude_desktop():
+    for path in (Path("/Applications/Claude.app"), Path.home() / "Applications/Claude.app"):
+        try:
+            info = plistlib.loads((path / "Contents/Info.plist").read_bytes())
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        if isinstance(info, dict) and info.get("CFBundleIdentifier") == "com.anthropic.claudefordesktop":
+            return path
+    return None
+
+
+def launch_claude_desktop(desktop, *, open_code=True):
+    command = ["/usr/bin/open"]
+    if not open_code:
+        command.append("-g")
+    command.extend(("-a", str(desktop)))
+    if open_code:
+        command.append("claude://code/new")
+    try:
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError) as error:
+        message = "Could not open Claude Code in Claude Desktop." if open_code else "Could not reopen Claude Desktop."
+        raise OSError(message) from error
+
+
+def desktop_profile(settings, effort=""):
+    env = gateway.read_object(settings.read_bytes())["env"]
+    url = env["ANTHROPIC_BASE_URL"]
+    key = env["ANTHROPIC_AUTH_TOKEN"]
+    if url != f"http://127.0.0.1:{gateway.DESKTOP_PORT}" or not gateway.SESSION_KEY.fullmatch(key):
+        raise ValueError("Invalid desktop gateway settings")
+    profile = {
+        "inferenceProvider": "gateway",
+        "inferenceCredentialKind": "static",
+        "inferenceGatewayBaseUrl": url,
+        "inferenceGatewayAuthScheme": "bearer",
+        "inferenceGatewayApiKey": key,
+        "alwaysStartWithDefaultModel": True,
+    }
+    if effort:
+        profile["defaultModelEffort"] = effort
+    return profile
+
+
+def write_private_profile(destination, profile):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".claude-gateway-",
+                                         dir=destination.parent, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(profile, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def rounded_pixels(root, fill, outline, radius, backdrop):
+    size = radius * 2 + 3
+    image = tk.PhotoImage(master=root, width=size, height=size)
+    center = (size - 1) / 2
+
+    base, border, interior = map(rgb, (backdrop, outline, fill))
+    offsets = [max(abs(pixel - center) - (size / 2 - radius), 0) for pixel in range(size)]
+    rows = []
+    for dy in offsets:
+        colors = []
+        for dx in offsets:
+            distance = math.hypot(dx, dy) - radius
+            outer = min(1, max(0, 0.5 - distance))
+            inner = min(1, max(0, -0.5 - distance))
+            color = blend(blend(base, border, outer), interior, inner)
+            colors.append("#" + color.hex())
+        rows.append("{" + " ".join(colors) + "}")
+    image.put(" ".join(rows))
+    return image
+
+
+def rounded_panel(canvas, bounds, radius, fill, outline):
+    x1, y1, x2, y2 = bounds
+    points = []
+    for x, y, start in ((x2 - radius, y1 + radius, -90), (x2 - radius, y2 - radius, 0),
+                        (x1 + radius, y2 - radius, 90), (x1 + radius, y1 + radius, 180)):
+        for angle in range(start, start + 91, 10):
+            radians = math.radians(angle)
+            points.extend((x + radius * math.cos(radians), y + radius * math.sin(radians)))
+    return canvas.create_polygon(points, fill=fill, outline=outline, width=1)
+
+
+class WindowTheme:
+    def __init__(self, root):
+        self.root = root
+        icons = ("gateway-brand", "key", "eye", "eye-slash", "play", "play-disabled", "stop", "stop-disabled",
+                 "external", "external-disabled", "dropdown")
+        self.images = {
+            name: tk.PhotoImage(master=root, file=str(ASSETS / f"{name}.png")).subsample(2, 2)
+            for name in icons
+        }
+        self.images["background"] = tk.PhotoImage(master=root, file=str(ASSETS / "gateway-background.png"))
+        self.backgrounds = []
+        root.configure(background=BG)
+        root.option_add("*TCombobox*Listbox.font", (FONT, TEXT_SIZE))
+        root.option_add("*TCombobox*Listbox.background", FIELD)
+        root.option_add("*TCombobox*Listbox.foreground", INK)
+        root.option_add("*TCombobox*Listbox.selectBackground", SELECTION)
+        root.option_add("*TCombobox*Listbox.selectForeground", INK)
+        self.style = ttk.Style(root)
+        self.style.theme_use("clam")
+        primary = (PRIMARY, PRIMARY)
+        hover = (blend_color(PRIMARY, ACCENT, 0.32), ACCENT)
+        self.button("Primary", PRIMARY_INK, primary, hover, backdrop=PANEL)
+        self.button("Initialize", PRIMARY_INK, primary, hover)
+        self.button("Secondary", MUTED, (FIELD, LINE), (PANEL, ACCENT))
+        self.button("Danger", DANGER_INK, DANGER, (blend_color(DANGER[0], PRIMARY, 0.15), DANGER[1]), backdrop=PANEL)
+        self.button("Visibility", MUTED, (FIELD, FIELD), (PANEL, PANEL), radius=4, backdrop=FIELD, disabled=(FIELD, FIELD))
+        self.style.layout("ExportLink.TButton", [("Button.focus", {
+            "sticky": "nsew", "children": [("Button.label", {"sticky": "w"})],
+        })])
+        self.style.configure("ExportLink.TButton", background=BG, foreground=ACCENT, focuscolor=ACCENT,
+                             padding=0, font=(FONT, 10, "underline"))
+        self.style.map("ExportLink.TButton", foreground=[("active", INK)])
+        self.combobox()
+
+    def surface(self, name, radius, resting, states, backdrop):
+        default = rounded_pixels(self.root, *resting, radius, backdrop)
+        images = [(state, rounded_pixels(self.root, *colors, radius, backdrop)) for state, colors in states]
+        self.backgrounds.extend((default, *(image for _, image in images)))
+        self.style.element_create(name, "image", default, *images, border=radius + 1, sticky="nsew")
+
+    def button(self, name, foreground, resting, hover, *, radius=7, backdrop=BG, disabled=OFF):
+        border = name + ".Button.surface"
+        states = [("disabled", disabled), ("pressed", hover), ("active", hover),
+                  ("focus", (resting[0], ACCENT))]
+        self.surface(border, radius, resting, states, backdrop)
+        style = name + ".TButton"
+        self.style.layout(style, [(border, {
+            "sticky": "nsew",
+            "children": [("Button.padding", {
+                "sticky": "nsew", "children": [("Button.label", {"sticky": ""})],
+            })],
+        })])
+        self.style.configure(style, foreground=foreground, background=resting[0], anchor="center", padding=0,
+                             font=(FONT, 11, "normal"))
+        self.style.map(style, foreground=[("disabled", OFF_INK)])
+
+    def combobox(self):
+        self.surface("Copilot.Combobox.field", 6, (FIELD, LINE),
+                     [("disabled", (FIELD, DISABLED_LINE)), ("focus", (FIELD, ACCENT))], BG)
+        self.style.element_create("Copilot.Combobox.downarrow", "image", self.images["dropdown"],
+                                  width=25, sticky="")
+        self.style.layout("Copilot.TCombobox", [("Copilot.Combobox.field", {
+            "sticky": "nsew", "children": [
+                ("Copilot.Combobox.downarrow", {"side": "right", "sticky": ""}),
+                ("Combobox.padding", {
+                    "sticky": "nsew", "children": [("Combobox.textarea", {"sticky": "nsew"})],
+                }),
+            ],
+        })])
+        self.style.configure("Copilot.TCombobox", foreground=INK, fieldbackground=FIELD,
+                             selectforeground=INK, selectbackground=FIELD, padding=(13, 0, 0, 0))
+        self.style.map("Copilot.TCombobox", foreground=[("disabled", DIM)],
+                       fieldbackground=[("readonly", FIELD), ("disabled", FIELD)])
+
+
+class ControlPanel:
+    def __init__(self, root):
+        self.root = root
+        self.token = tk.StringVar(root)
+        self.model = tk.StringVar(root, AUTO_MODEL)
+        self.effort = tk.StringVar(root, AUTO_EFFORT)
+        self.catalog = {}
+        self.events = queue.Queue()
+        self.initializing = False
+        self.syncing_desktop = False
+        self.process = None
+        self.session = None
+        self.state = "idle"
+        self.active_effort = ""
+        self.active_endpoint = ""
+        self.token_error = False
+        self.closing = False
+        self.stop_deadline = None
+        self.create_window()
+        if apply_window_appearance is not None:
+            root.after_idle(apply_window_appearance)
+        try:
+            saved_token = token_store.load_token()
+            if saved_token:
+                self.token.set(saved_token)
+                self.note("Saved token loaded. Click Initialize to validate it and load models.")
+        except (OSError, ValueError):
+            self.note("Could not read your saved token. Enter it again to initialize.", True)
+        self.token.trace_add("write", self.token_changed)
+        self.sync_buttons()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        if sys.platform == "darwin":
+            root.createcommand("::tk::mac::Quit", self.close)
+        root.after(75, self.poll)
+
+    def create_window(self):
+        root = self.root
+        root.title("Claude Copilot")
+        root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        root.resizable(False, False)
+        self.theme = WindowTheme(root)
+        images = self.theme.images
+
+        menu = tk.Menu(root)
+        settings = tk.Menu(menu, tearoff=False)
+        settings.add_command(label="Export Claude Desktop Configuration…", command=self.export_desktop_profile)
+        settings.add_command(label="Clear Saved Token…", command=self.forget_token)
+        settings.add_separator()
+        settings.add_command(label=SYNC_DESKTOP_LABEL, command=self.sync_desktop, accelerator="Command+Shift+O")
+        if sys.platform == "darwin":
+            root.bind("<Command-Shift-KeyPress-O>", lambda _event: self.sync_desktop())
+        menu.add_cascade(label="Settings", menu=settings)
+        root.configure(menu=menu)
+        self.settings_menu = settings
+
+        surface = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
+        surface.pack(fill="both", expand=True)
+        self.surface = surface
+        surface.create_image(0, 0, image=images["background"], anchor="nw")
+        surface.create_image(CONTENT_LEFT, 34, image=images["gateway-brand"], anchor="w")
+
+        initialize_width = 112
+        initialize_left = CONTENT_LEFT + FORM_WIDTH - initialize_width
+        token_top = 98
+        self.canvas_label(CONTENT_LEFT, 84, "GitHub Token", 10, MUTED)
+        self.create_token_field(surface, images, initialize_left - 10, token_top)
+
+        self.initialize_button = ttk.Button(surface, text="Initialize", style="Initialize.TButton",
+                                           command=self.initialize)
+        self.initialize_button.place(x=initialize_left, y=token_top, width=initialize_width, height=BUTTON_HEIGHT)
+
+        self.canvas_label(CONTENT_LEFT, 152, "Default Model", 10, MUTED)
+        self.canvas_label(CONTENT_LEFT, 220, "Reasoning Effort", 10, MUTED)
+        self.model_entry = ttk.Combobox(surface, textvariable=self.model, values=(AUTO_MODEL,),
+                                        font=(FONT, TEXT_SIZE), state="readonly", style="Copilot.TCombobox")
+        self.model_entry.place(x=CONTENT_LEFT, y=166, width=FORM_WIDTH, height=BUTTON_HEIGHT)
+        self.model_entry.bind("<<ComboboxSelected>>", self.sync_effort_options)
+        self.model_hint = tk.Label(surface, text="Initialize to load models", bg=FIELD, fg=DIM,
+                                   font=(FONT, 9), bd=0, padx=0, pady=0)
+        self.effort_entry = ttk.Combobox(surface, textvariable=self.effort,
+                                         values=(AUTO_EFFORT,),
+                                         font=(FONT, TEXT_SIZE), state="readonly", style="Copilot.TCombobox")
+        self.effort_entry.place(x=CONTENT_LEFT, y=234, width=FORM_WIDTH, height=BUTTON_HEIGHT)
+        self.effort_entry.bind("<<ComboboxSelected>>", lambda _event: self.sync_gateway_card())
+        for picker in (self.model_entry, self.effort_entry):
+            picker.bind("<Left>", lambda event: self.cycle_picker(event.widget, -1))
+            picker.bind("<Right>", lambda event: self.cycle_picker(event.widget, 1))
+
+        self.feedback_font = tkfont.Font(root=root, family=FONT, size=10)
+        self.feedback = surface.create_text(CONTENT_LEFT, 284, anchor="nw", width=FORM_WIDTH,
+                                            justify="left", font=self.feedback_font)
+        self.feedback_circle = surface.create_oval(41, 286, 53, 298, width=1.3, state="hidden")
+        surface.create_line(47, 289, 47, 293, fill=ERROR, width=1.4, capstyle="round", tags="feedback-error")
+        surface.create_oval(46.4, 294.6, 47.6, 295.8, fill=ERROR, outline="", tags="feedback-error")
+        surface.create_line(44, 292, 46, 294, 50, 290, fill=SUCCESS, width=1.4,
+                            capstyle="round", joinstyle="round", tags="feedback-success")
+        self.export_link = ttk.Button(surface, text="Export Configuration…", style="ExportLink.TButton",
+                                      cursor="hand2", command=self.export_desktop_profile)
+        self.export_link.bind("<Return>", lambda _event: self.export_link.invoke())
+        self.note("Initialize to validate and save your GitHub token on this Mac.")
+        self.create_gateway_card()
+
+    def create_gateway_card(self):
+        surface = self.surface
+        left, right = CARD_LEFT + 16, CONTENT_RIGHT - 16
+        self.status_card = rounded_panel(surface, (CARD_LEFT, CARD_TOP, CONTENT_RIGHT, CARD_BOTTOM),
+                                         12, PANEL, CARD_LINE)
+        self.canvas_label(left, 100, "GATEWAY", 9, DIM)
+        self.status_halo = surface.create_oval(left - 3, 117, left + 11, 131,
+                                               fill=blend_color(PANEL, SUCCESS, 0.18), outline="", state="hidden")
+        self.status_dot = surface.create_oval(left, 120, left + 8, 128, fill=DIM, outline="")
+        self.state_label = surface.create_text(left + 17, 124, text="", fill=INK,
+                                               font=(FONT, 15, "bold"), anchor="w")
+        self.state_subtitle = self.canvas_label(left, 146, "", 10, DIM)
+        surface.create_line(left, 165, right, 165, fill=CARD_LINE)
+        self.gateway_value_font = tkfont.Font(root=self.root, family=FONT, size=10)
+        self.gateway_values = {}
+        for name, y in (("Model", 182), ("Effort", 204), ("Endpoint", 226)):
+            self.canvas_label(left, y, name, 10, DIM)
+            self.gateway_values[name.lower()] = surface.create_text(
+                right, y, text="—", fill=MUTED, font=self.gateway_value_font, anchor="e")
+
+        self.start_button = ttk.Button(surface, text="  Start", style="Primary.TButton", compound="left",
+                                      command=self.toggle_gateway)
+        self.start_button.place(x=left, y=260, width=right - left, height=BUTTON_HEIGHT)
+        self.open_button = ttk.Button(surface, text="  Reopen Claude Code", style="Primary.TButton", compound="left",
+                                     command=self.open_claude)
+        self.open_button.place(x=left, y=302, width=right - left, height=BUTTON_HEIGHT)
+
+    def canvas_label(self, x, y, text, size=TEXT_SIZE, color=INK):
+        return self.surface.create_text(x, y, text=text, fill=color, font=(FONT, size), anchor="w")
+
+    @staticmethod
+    def cycle_picker(picker, direction):
+        if picker.instate(("!disabled",)):
+            count = len(picker.cget("values"))
+            picker.current((picker.current() + direction) % count)
+            picker.event_generate("<<ComboboxSelected>>")
+        return "break"
+
+    def create_token_field(self, surface, images, right, top):
+        self.token_border = rounded_panel(surface, (CONTENT_LEFT, top, right, top + BUTTON_HEIGHT), 7, FIELD, LINE)
+        surface.create_image(CONTENT_LEFT + 19, top + 17, image=images["key"])
+        separator = CONTENT_LEFT + 38
+        surface.create_line(separator, top + 9, separator, top + 25, fill=LINE)
+        entry_left = separator + 10
+        eye_left = right - 35
+        self.token_text_bounds = {"x": entry_left, "y": top + 4, "width": eye_left - entry_left - 7, "height": 26}
+        self.token_entry = tk.Entry(surface, textvariable=self.token, show="•", font=(FONT, TEXT_SIZE), bd=0,
+                                    bg=FIELD, fg=INK, insertbackground=INK, highlightthickness=0,
+                                    relief="flat", disabledbackground=FIELD, disabledforeground=DIM,
+                                    selectbackground=SELECTION, selectforeground=INK)
+        self.token_entry.place(**self.token_text_bounds)
+        self.token_hint = tk.Label(surface, text="Enter your GitHub token", bg=FIELD, fg=DIM, padx=0, pady=0,
+                                   anchor="w", font=(FONT, TEXT_SIZE))
+        self.token_hint.bind("<Button-1>", lambda _event: self.token_entry.focus_set())
+        self.token_entry.bind("<FocusIn>", self.sync_token_field)
+        self.token_entry.bind("<FocusOut>", self.sync_token_field)
+        self.token.trace_add("write", self.sync_token_field)
+        self.eye_button = ttk.Button(surface, text="Show Token", image=images["eye"], style="Visibility.TButton",
+                                     command=self.toggle_token)
+        self.eye_button.place(x=eye_left, y=top + 4, width=29, height=26)
+        self.sync_token_field()
+
+    def sync_token_field(self, *_):
+        focused = self.root.focus_get() is self.token_entry
+        outline = ERROR if self.token_error else ACCENT if focused else LINE
+        self.surface.itemconfigure(self.token_border, outline=outline)
+        if not focused and not self.token.get():
+            self.token_hint.place(**self.token_text_bounds)
+        else:
+            self.token_hint.place_forget()
+
+    def mask_token(self, visible=False):
+        self.token_entry.configure(show="" if visible else "•")
+        self.eye_button.configure(text="Hide Token" if visible else "Show Token",
+                                  image=self.theme.images["eye-slash" if visible else "eye"])
+
+    def toggle_token(self):
+        self.mask_token(visible=bool(self.token_entry.cget("show")))
+
+    def note(self, text, error=False, *, success=False, show_export=False):
+        surface = self.surface
+        icon = error or success
+        inset = 24 if icon else 0
+        surface.coords(self.feedback, CONTENT_LEFT + inset, 284)
+        surface.itemconfigure(self.feedback, text=text, fill=ERROR if error else MUTED, width=FORM_WIDTH - inset)
+        surface.itemconfigure(self.feedback_circle, outline=ERROR if error else SUCCESS,
+                              state="normal" if icon else "hidden")
+        surface.itemconfigure("feedback-error", state="normal" if error else "hidden")
+        surface.itemconfigure("feedback-success", state="normal" if success and not error else "hidden")
+        if not show_export:
+            self.export_link.place_forget()
+            return
+        _, top, right, bottom = surface.bbox(self.feedback)
+        link_x = right + 8
+        if (bottom - top <= self.feedback_font.metrics("linespace") + 2
+                and link_x + self.export_link.winfo_reqwidth() <= CONTENT_LEFT + FORM_WIDTH):
+            self.export_link.place(x=link_x, y=top)
+        else:
+            self.export_link.place(x=CONTENT_LEFT + inset, y=bottom + 3)
+
+    def sync_buttons(self):
+        available = not self.syncing_desktop and not self.closing
+        editing = available and self.state == "idle" and self.process is None and not self.initializing
+        can_start = editing and bool(self.catalog)
+        running = available and self.state == "running"
+        stop_mode = self.state != "idle"
+        stoppable = available and self.state in ("starting", "running")
+        self.token_entry.configure(state="normal" if editing else "disabled")
+        for option in (self.model_entry, self.effort_entry):
+            option.configure(state="readonly" if can_start else "disabled")
+        if not self.catalog:
+            self.model_hint.place(x=CONTENT_LEFT + FORM_WIDTH - 32, y=183, anchor="e")
+        else:
+            self.model_hint.place_forget()
+        self.initialize_button.configure(state="normal" if editing else "disabled",
+                                         style="Secondary.TButton" if can_start else "Initialize.TButton",
+                                         text="Initializing…" if self.initializing else "Initialize")
+        self.eye_button.configure(state="normal" if editing else "disabled")
+        images = self.theme.images
+        enabled = stoppable if stop_mode else can_start
+        icon = "stop" if stop_mode else "play"
+        self.start_button.configure(state="normal" if enabled else "disabled",
+                                    text="  Stop" if stop_mode else "  Start",
+                                    style="Danger.TButton" if stop_mode else "Primary.TButton",
+                                    image=images[icon if enabled else f"{icon}-disabled"])
+        self.open_button.configure(state="normal" if running else "disabled",
+                                   image=images["external" if running else "external-disabled"])
+        self.settings_menu.entryconfigure(0, state="normal" if running else "disabled")
+        self.settings_menu.entryconfigure(1, state="normal" if editing else "disabled")
+        can_sync = running and claude_desktop_running is not None and quit_claude_desktop is not None
+        self.settings_menu.entryconfigure(SYNC_DESKTOP_LABEL, state="normal" if can_sync else "disabled")
+        self.sync_gateway_card()
+
+    def selected_model(self):
+        return self.model.get() if self.catalog else ""
+
+    def sync_gateway_card(self):
+        labels = {
+            "starting": ("Starting", "Opening the local endpoint", ACCENT),
+            "running": ("Running", "Keep this window open", SUCCESS),
+            "stopping": ("Stopping", "Closing the local endpoint", ACCENT),
+        }
+        if self.initializing:
+            label, subtitle, color = "Initializing", "Validating your GitHub token", ACCENT
+        elif self.state != "idle":
+            label, subtitle, color = labels[self.state]
+        elif self.catalog:
+            label, subtitle, color = "Ready", "Start the local gateway", ACCENT
+        else:
+            label, subtitle, color = "Not initialized", "Validate a token to get started", DIM
+        surface = self.surface
+        surface.itemconfigure(self.state_label, text=label)
+        surface.itemconfigure(self.state_subtitle, text=subtitle)
+        surface.itemconfigure(self.status_dot, fill=color)
+        surface.itemconfigure(self.status_halo, state="normal" if self.state == "running" else "hidden")
+
+        model = self.selected_model()
+        effort = self.effort.get() if model else ""
+        if self.active_endpoint:
+            effort = EFFORT_LABELS.get(self.active_effort, AUTO_EFFORT)
+        for name, value in (("model", model), ("effort", effort), ("endpoint", self.active_endpoint)):
+            surface.itemconfigure(self.gateway_values[name], text=self.fit_gateway_value(value) if value else "—")
+
+    def fit_gateway_value(self, value):
+        if self.gateway_value_font.measure(value) <= 135:
+            return value
+        while self.gateway_value_font.measure(f"{value}…") > 135:
+            value = value[:-1]
+        return f"{value}…"
+
+    def toggle_gateway(self):
+        if self.state == "idle":
+            self.start()
+        else:
+            self.stop()
+
+    def forget_token(self):
+        if not messagebox.askokcancel("Clear Saved Token", "Enter your token again to initialize the gateway.",
+                                     parent=self.root):
+            return
+        try:
+            token_store.delete_token()
+        except (OSError, ValueError):
+            self.note("Could not clear your saved token.", True)
+            return
+        self.token.set("")
+        self.mask_token()
+        self.note("Saved token cleared.")
+
+    def remember_token(self, message):
+        token = self.token.get().strip()
+        try:
+            saved = token_store.load_token()
+        except (OSError, ValueError):
+            saved = ""
+        try:
+            if saved != token:
+                token_store.save_token(token)
+        except (OSError, ValueError):
+            self.note(f"{message} Could not save your token on this Mac.", True)
+            return
+        self.note(message, success=True)
+
+    def token_changed(self, *_):
+        needs_initialization = self.token_error or bool(self.catalog)
+        self.token_error = False
+        if self.catalog:
+            self.clear_catalog()
+            self.sync_buttons()
+        if needs_initialization:
+            self.note("Token changed. Click Initialize to validate it and reload models.")
+
+    def clear_catalog(self):
+        self.catalog = {}
+        self.model.set(AUTO_MODEL)
+        self.model_entry.configure(values=(AUTO_MODEL,))
+        self.sync_effort_options()
+
+    def sync_effort_options(self, event=None):
+        model = self.selected_model()
+        levels = self.catalog[model].effort_levels if model else ()
+        values = (AUTO_EFFORT, *(EFFORT_LABELS[level] for level in levels))
+        self.effort_entry.configure(values=values)
+        supported = self.effort.get() in values
+        if not supported:
+            self.effort.set(AUTO_EFFORT)
+        if event is not None:
+            if not supported:
+                self.note("Effort reset to Auto. This model does not support the previous level.")
+            self.sync_gateway_card()
+        return supported
+
+    def credentials(self):
+        self.mask_token()
+        token = self.token.get().strip()
+        if len(token) > 512 or not gateway.PAT.fullmatch(token):
+            self.token_error = True
+            self.sync_token_field()
+            self.note("Enter a fine-grained GitHub token with Copilot Requests permission.", True)
+            self.token_entry.focus_set()
+            return None
+        return token
+
+    def initialize(self):
+        if self.initializing or self.closing or self.state != "idle" or self.process is not None:
+            return
+        token = self.credentials()
+        if token is None:
+            return
+        self.token_error = False
+        self.sync_token_field()
+        self.initializing = True
+        self.note("Validating your GitHub token and loading Copilot models…")
+        self.sync_buttons()
+        threading.Thread(target=self.perform_initialize, args=(token,), daemon=True).start()
+
+    def perform_initialize(self, token):
+        try:
+            models = gateway.load_model_catalog(token, str(uuid.uuid4()))
+            self.events.put(("initialize", (token, models), None))
+        except (gateway.GatewayError, gateway.TransportFailure) as error:
+            self.events.put(("initialize", (token, None), str(error)))
+        except gateway.IO_ERRORS:
+            self.events.put(("initialize", (token, None), "Could not reach GitHub Copilot. Try Initialize again."))
+
+    def start(self):
+        if self.state != "idle" or self.process is not None or self.initializing or self.closing:
+            return
+        if not self.catalog:
+            self.note("Click Initialize before starting the gateway.", True)
+            return
+        self.mask_token()
+        request = {
+            "token": self.token.get().strip(),
+            "model": self.selected_model(),
+            "effort": EFFORT_VALUES.get(self.effort.get(), ""),
+            "desktop": True,
+            "models": {model_id: asdict(entry) for model_id, entry in self.catalog.items()},
+        }
+        try:
+            payload = json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n"
+            if len(payload.encode("utf-8")) > gateway.MAX_WORKER_REQUEST:
+                raise ValueError("Gateway configuration exceeds the worker request limit")
+        except ValueError:
+            self.note("Could not prepare the gateway configuration. Try Initialize again.", True)
+            return
+        self.state = "starting"
+        self.note("Starting the local gateway…")
+        try:
+            self.session = tempfile.TemporaryDirectory(prefix="claude-copilot-ui-")
+            env = os.environ.copy()
+            env.pop("COPILOT_GITHUB_TOKEN", None)
+            self.process = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(CORE), "--gateway-worker", self.session.name],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                encoding="utf-8", env=env,
+            )
+            threading.Thread(target=self.read_worker, args=(self.process,), daemon=True).start()
+            self.process.stdin.write(payload)
+            self.process.stdin.flush()
+        except OSError:
+            if self.process is not None:
+                self.stop()
+            else:
+                self.release_session()
+                self.state = "idle"
+            self.note("Could not start the local gateway.", True)
+        self.sync_buttons()
+
+    def read_worker(self, process):
+        try:
+            message = json.loads(process.stdout.readline())
+            if not isinstance(message, dict):
+                raise ValueError("Expected worker state")
+        except (OSError, ValueError):
+            message = {"type": "error", "message": "The gateway process could not start."}
+        self.events.put(("worker", process, message))
+
+    def open_claude(self):
+        try:
+            desktop = find_claude_desktop()
+            if desktop is None:
+                raise ValueError("Claude Desktop was not found. Move Claude.app to Applications.")
+            launch_claude_desktop(desktop)
+            if self.active_effort:
+                self.note(f"Opened Claude Code. The gateway applies {EFFORT_LABELS[self.active_effort]} effort where supported.",
+                          success=True)
+            else:
+                self.note("Opened Claude Code. Keep the gateway running while you use it.", success=True)
+        except (ValueError, OSError) as error:
+            self.note(str(error), True)
+
+    def sync_desktop(self, *, open_code=True):
+        if self.state != "running" or self.process is None or self.syncing_desktop or self.closing:
+            return
+        desktop = find_claude_desktop()
+        if desktop is None:
+            if open_code:
+                self.note("Claude Desktop was not found. Move Claude.app to Applications.", True)
+            return
+        if claude_desktop_running is None or quit_claude_desktop is None:
+            if open_code:
+                self.note("Use the installed macOS app to sync Claude Desktop.", True)
+            return
+        self.syncing_desktop = True
+        if open_code:
+            self.note("Syncing the default effort and reopening Claude Code…")
+        else:
+            self.note("Gateway running. Restart Claude Desktop to apply the selected settings.")
+        self.sync_buttons()
+        if not open_code:
+            confirmed = messagebox.askyesno(
+                "Restart Claude Desktop",
+                "Restart Claude Desktop now to apply the selected model and reasoning effort to new sessions?",
+                detail="The gateway will keep running if you choose to restart later.",
+                default="no", parent=self.root,
+            )
+            if not confirmed or self.closing:
+                self.syncing_desktop = False
+                self.note("Gateway running. Claude Desktop restart postponed.")
+                if self.closing:
+                    self.stop()
+                self.sync_buttons()
+                return
+            self.note("Gateway running. Applying settings and restarting Claude Desktop…")
+        threading.Thread(target=self.perform_desktop_sync,
+                         args=(desktop, self.process, self.active_effort, open_code), daemon=True).start()
+
+    def perform_desktop_sync(self, desktop, process, effort, open_code):
+        def quit_current_desktop():
+            try:
+                quit_claude_desktop(str(desktop))
+            except OSError as error:
+                raise DesktopSyncError(str(error)) from error
+
+        show_export = False
+        try:
+            changed = sync_desktop_effort(
+                effort, is_running=claude_desktop_running, quit_desktop=quit_current_desktop,
+                reopen=lambda: launch_claude_desktop(desktop, open_code=open_code),
+                gateway_ready=lambda: self.process is process and process.poll() is None,
+                open_code=open_code,
+                restart=not open_code,
+            )
+        except DesktopSyncError as error:
+            message = str(error) if open_code else f"Gateway running. Effort sync failed. {error}"
+            failed = True
+            show_export = isinstance(error, DesktopProfileRequired)
+        else:
+            effort_label = EFFORT_LABELS.get(effort, AUTO_EFFORT)
+            if open_code:
+                action = "Synced" if changed else "Already using"
+                message = f"{action} {effort_label} effort. Opened Claude Code."
+            else:
+                message = f"Gateway running. Claude Desktop reopened with {effort_label} effort."
+            failed = False
+        self.events.put(("desktop-sync", message, (failed, show_export)))
+
+    def export_desktop_profile(self):
+        destination = filedialog.asksaveasfilename(
+            parent=self.root, title="Export Claude Desktop Configuration",
+            initialfile="Claude Copilot Gateway.json", defaultextension=".json",
+            filetypes=[("JSON Configuration", "*.json")],
+        )
+        if not destination:
+            return
+        try:
+            if self.session is None:
+                raise ValueError("Gateway is not running")
+            profile = desktop_profile(Path(self.session.name) / "settings.json", self.active_effort)
+            write_private_profile(Path(destination), profile)
+            self.note("Exported. In Claude Desktop, import and apply it in Configure Third-Party Inference.")
+        except (KeyError, TypeError, ValueError, OSError):
+            self.note("Could not export the configuration. Check the save location and gateway status.", True,
+                      show_export=self.state == "running" and self.session is not None)
+
+    def stop(self):
+        if self.process is None or self.state == "stopping" or self.syncing_desktop:
+            return
+        self.state = "stopping"
+        self.stop_deadline = time.monotonic() + 0.8
+        self.note("Stopping the local gateway…")
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        self.sync_buttons()
+
+    def release_session(self):
+        if self.process is not None:
+            for stream in (self.process.stdin, self.process.stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            self.process = None
+        if self.session is not None:
+            self.session.cleanup()
+            self.session = None
+
+    def close(self):
+        self.closing = True
+        if self.syncing_desktop:
+            return
+        if self.process is not None:
+            self.stop()
+        else:
+            self.root.destroy()
+
+    def poll(self):
+        while True:
+            try:
+                event, result, details = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if event == "worker":
+                if result is not self.process or self.state != "starting":
+                    continue
+                if details.get("type") == "ready":
+                    self.state = "running"
+                    self.active_effort = details.get("effort", "")
+                    self.active_endpoint = details["base_url"].removeprefix("http://")
+                    self.note("Gateway running.", success=True)
+                    self.sync_desktop(open_code=False)
+                else:
+                    self.state = "idle"
+                    self.note(details.get("message", "The gateway process could not start."), True)
+            elif event == "initialize":
+                self.initializing = False
+                token, models = result
+                if token != self.token.get().strip():
+                    self.note("Token changed. Click Initialize to validate it and reload models.")
+                elif details:
+                    self.clear_catalog()
+                    self.token_error = True
+                    self.sync_token_field()
+                    self.note(details, True)
+                else:
+                    self.catalog = models
+                    self.model_entry.configure(values=tuple(models))
+                    if self.model.get() not in models:
+                        self.model.set(gateway.select_model(models))
+                    message = f"Initialized. {len(models)} Claude models available."
+                    if not self.sync_effort_options():
+                        message += " Effort reset to Auto because the model does not support the previous level."
+                    self.remember_token(message)
+            elif event == "desktop-sync":
+                self.syncing_desktop = False
+                failed, show_export = details
+                self.note(result, failed, success=not failed, show_export=show_export and not self.closing)
+                if self.closing:
+                    self.stop()
+            self.sync_buttons()
+
+        if self.process is not None:
+            if self.process.poll() is not None and self.state != "starting":
+                previous = self.state
+                self.release_session()
+                self.state = "idle"
+                self.active_effort = ""
+                self.active_endpoint = ""
+                if previous == "stopping":
+                    self.note("The local gateway has stopped.")
+                elif previous == "running":
+                    self.note("The local gateway exited unexpectedly.", True)
+                self.sync_buttons()
+            elif self.state == "stopping" and time.monotonic() >= self.stop_deadline:
+                self.process.kill()
+                self.stop_deadline = time.monotonic() + 1
+
+        if self.closing and self.process is None and not self.syncing_desktop:
+            self.root.destroy()
+            return
+        self.root.after(75, self.poll)
+
+
+def main():
+    root = tk.Tk()
+    ControlPanel(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

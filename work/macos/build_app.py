@@ -1,0 +1,197 @@
+"""Assemble the verified Python.org runtime and local gateway as a macOS app."""
+
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+
+
+BUILD = Path(__file__).resolve().parent
+ROOT = BUILD.parent.parent
+EXPANDED = BUILD / "python-expanded"
+STAGE = BUILD / "stage"
+APP = STAGE / "Claude Copilot.app"
+CONTENTS = APP / "Contents"
+RESOURCES = CONTENTS / "Resources"
+FRAMEWORK = CONTENTS / "Frameworks" / "Python.framework"
+RUNTIME = FRAMEWORK / "Versions" / "3.14"
+APP_VERSION = "1.0.16"
+BUILD_VERSION = "17"
+ICON_RESOURCE = "ClaudeCopilotLogo.icns"
+INSTALL_PATH = "/Library/Frameworks/Python.framework/"
+SYSTEM_PATHS = ("/usr/lib/", "/System/Library/")
+MACHO = {bytes.fromhex(value) for value in (
+    "feedfacf", "cffaedfe", "cafebabe", "cafebabf", "bebafeca", "bfbafeca",
+)}
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT)
+
+
+def machos(directory):
+    for path in directory.rglob("*"):
+        if path.suffix not in (".so", ".dylib") and not os.access(path, os.X_OK):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as file:
+            if file.read(4) in MACHO:
+                yield path
+
+
+def relocate(path):
+    dependencies = dict.fromkeys(re.findall(r"^\s+(\S.*?) \(compatibility version", run("otool", "-L", path), re.M))
+    commands = run("otool", "-l", path)
+    identifier = re.search(r"cmd LC_ID_DYLIB\n\s+cmdsize \d+\n\s+name (.*?) \(offset", commands)
+    identifier = identifier.group(1) if identifier else None
+    rpaths = dict.fromkeys(re.findall(r"cmd LC_RPATH\n\s+cmdsize \d+\n\s+path (.*?) \(offset", commands))
+    changes = []
+    for dependency in dependencies:
+        if dependency.startswith(INSTALL_PATH):
+            relative = dependency[len(INSTALL_PATH):]
+            if dependency == identifier:
+                changes.extend(("-id", "@rpath/Python.framework/" + relative))
+            else:
+                target = FRAMEWORK / relative
+                if not target.is_file():
+                    raise RuntimeError(f"Missing packaged dependency {dependency}")
+                changes.extend(("-change", dependency, "@loader_path/" + os.path.relpath(target, path.parent)))
+        elif dependency.startswith("/") and not dependency.startswith(SYSTEM_PATHS):
+            raise RuntimeError(f"Unexpected absolute dependency {dependency} in {path}")
+    for entry in rpaths:
+        if entry.startswith(INSTALL_PATH):
+            target = FRAMEWORK / entry[len(INSTALL_PATH):]
+            changes.extend(("-rpath", entry, "@loader_path/" + os.path.relpath(target, path.parent)))
+        elif entry.startswith("/") and not entry.startswith(SYSTEM_PATHS):
+            raise RuntimeError(f"Unexpected absolute rpath {entry} in {path}")
+    if changes:
+        run("install_name_tool", *changes, path)
+
+
+def sign(path):
+    run("codesign", "--force", "--sign", "-", "--timestamp=none", path)
+
+
+def prune_toolkit_development_files():
+    for toolkit in (RUNTIME / "Frameworks").glob("*.framework"):
+        for base in (toolkit, (toolkit / "Versions" / "Current").resolve()):
+            for pattern in ("*Headers", "*Config.sh", "*stub.a", "pkgconfig"):
+                for path in base.glob(pattern):
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+
+
+def sign_app():
+    for binary in machos(FRAMEWORK):
+        if binary.suffix in (".dylib", ".so") or binary.parent.name == "bin":
+            sign(binary)
+    nested = (path for path in FRAMEWORK.rglob("*") if path.is_dir() and not path.is_symlink()
+              and path.suffix in (".app", ".framework"))
+    for bundle in sorted(nested, key=lambda path: len(path.parts), reverse=True):
+        sign(bundle)
+    sign(FRAMEWORK)
+    sign(APP)
+    run("codesign", "--verify", "--deep", "--strict", APP)
+    shortcut = STAGE / "Applications"
+    if not shortcut.is_symlink():
+        shortcut.symlink_to("/Applications", target_is_directory=True)
+    print(APP)
+
+
+def install_app_code():
+    for script in ("claude_copilot.py", "claude_copilot_desktop.py", "claude_copilot_gui.py", "claude_copilot_token.py"):
+        shutil.copy2(ROOT / "outputs" / script, RESOURCES / script)
+    shutil.copytree(ROOT / "outputs" / "assets", RESOURCES / "assets", dirs_exist_ok=True)
+    shutil.copy2(BUILD / "ClaudeCopilot.icns", RESOURCES / ICON_RESOURCE)
+    helper = CONTENTS / "Helpers" / "CopilotTransport"
+    helper.parent.mkdir(exist_ok=True)
+    run("clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64",
+        "-mmacosx-version-min=11.0", BUILD / "copilot_transport.m", "-framework", "Foundation",
+        "-o", helper)
+    sign(helper)
+
+
+def compile_launcher():
+    launcher = CONTENTS / "MacOS" / "ClaudeCopilot"
+    run("clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64",
+        "-mmacosx-version-min=11.0", "-I", RUNTIME / "Headers",
+        ROOT / "work" / "claude_copilot_launcher.m", RUNTIME / "Python", "-framework", "Cocoa",
+        "-Wl,-rpath,@executable_path/../Frameworks", "-o", launcher)
+
+
+def refresh_app():
+    install_app_code()
+    compile_launcher()
+    info = CONTENTS / "Info.plist"
+    metadata = plistlib.loads(info.read_bytes())
+    previous_icon = metadata.get("CFBundleIconFile")
+    if previous_icon in ("ClaudeCopilot.icns", "ClaudeCopilotCopper.icns"):
+        (RESOURCES / previous_icon).unlink(missing_ok=True)
+    metadata.update(CFBundleShortVersionString=APP_VERSION, CFBundleVersion=BUILD_VERSION,
+                    CFBundleIconFile=ICON_RESOURCE, CFBundleDevelopmentRegion="en", CFBundleLocalizations=["en"])
+    info.write_bytes(plistlib.dumps(metadata))
+    sign(APP)
+    run("codesign", "--verify", "--deep", "--strict", APP)
+    print(APP)
+
+
+def build():
+    RESOURCES.mkdir(parents=True)
+    (CONTENTS / "MacOS").mkdir()
+    FRAMEWORK.parent.mkdir()
+    shutil.copytree(EXPANDED / "Python_Framework.pkg" / "Payload", FRAMEWORK, symlinks=True)
+    prune_toolkit_development_files()
+    standard_library = RUNTIME / "lib" / "python3.14"
+    for relative in ("test", "idlelib", "tkinter/test", "ensurepip", "site-packages"):
+        path = standard_library / relative
+        if path.is_dir():
+            shutil.rmtree(path)
+    for cache in tuple(standard_library.rglob("__pycache__")):
+        shutil.rmtree(cache)
+
+    install_app_code()
+    license_source = EXPANDED / "Python_Applications.pkg" / "Payload" / "Python 3.14" / "License.rtf"
+    shutil.copy2(license_source, RESOURCES / "Python-License.rtf")
+    (RESOURCES / "Runtime-Notice.txt").write_text(
+        "This app embeds Python 3.14.10 from the Python Software Foundation's macOS installer.\n"
+        "The Python framework's dynamic-library paths were relocated for this app.\n"
+        "Optional installer components and test modules were excluded.\n"
+        "See Python-License.rtf for the Python and bundled library licenses.\n",
+        encoding="utf-8",
+    )
+    metadata = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "Claude Copilot",
+        "CFBundleExecutable": "ClaudeCopilot",
+        "CFBundleIconFile": ICON_RESOURCE,
+        "CFBundleIdentifier": "com.claudecopilot.local",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleLocalizations": ["en"],
+        "CFBundleName": "Claude Copilot",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": APP_VERSION,
+        "CFBundleVersion": BUILD_VERSION,
+        "LSApplicationCategoryType": "public.app-category.developer-tools",
+        "LSMinimumSystemVersion": "11.0",
+        "NSHighResolutionCapable": True,
+    }
+    (CONTENTS / "Info.plist").write_bytes(plistlib.dumps(metadata))
+
+    binaries = list(machos(FRAMEWORK))
+    for binary in binaries:
+        relocate(binary)
+    compile_launcher()
+    sign_app()
+
+
+if __name__ == "__main__":
+    try:
+        build()
+    except subprocess.CalledProcessError as error:
+        print(error.output, end="")
+        raise

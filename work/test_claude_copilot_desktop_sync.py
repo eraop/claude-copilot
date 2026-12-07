@@ -1,0 +1,181 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs"))
+import claude_copilot_desktop as desktop
+
+
+class DesktopSyncTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        support = self.home / "Library/Application Support/Claude-3p"
+        self.library = support / "configLibrary"
+        self.library.mkdir(parents=True)
+        self.managed = self.home / "Managed Preferences"
+        overrides = patch.object(desktop, "MANAGED_PREFERENCES", self.managed)
+        overrides.start()
+        self.addCleanup(overrides.stop)
+        self.mode = support / "claude_desktop_config.json"
+        self.write(self.mode, {"deploymentMode": "3p"})
+        profile_id = "5cab8254-8e00-4a9b-b2d7-913d723ee043"
+        self.metadata = self.library / "_meta.json"
+        self.write(self.metadata, {"appliedId": profile_id, "entries": [{"id": profile_id, "name": "Copilot"}]})
+        self.file = self.library / (profile_id + ".json")
+        self.original = {
+            "inferenceProvider": "gateway", "inferenceCredentialKind": "static",
+            "inferenceGatewayBaseUrl": f"http://{desktop.HOST}:{desktop.DESKTOP_PORT}",
+            "inferenceGatewayApiKey": "fake-encrypted-key",
+            "uiProperty": {"nested": [1, True, None, "本地"]},
+        }
+        self.write(self.file, self.original)
+        self.running = True
+        self.ready = True
+        self.events = []
+
+    def write(self, path, data):
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def quit(self):
+        self.events.append("quit")
+        self.running = False
+
+    def reopen(self):
+        self.events.append("open")
+        self.running = True
+
+    def sync(self, effort, *, quit_desktop=None, reopen=None, **options):
+        return desktop.sync_desktop_effort(
+            effort, home=self.home, is_running=lambda: self.running,
+            quit_desktop=quit_desktop or self.quit, reopen=reopen or self.reopen,
+            gateway_ready=lambda: self.ready, **options,
+        )
+
+    def test_sync_and_auto_preserve_unrelated_settings(self):
+        def quit_with_window_state_change():
+            self.quit()
+            self.write(self.mode, {"deploymentMode": "3p", "savedWindowState": True})
+
+        before_metadata = self.metadata.read_bytes()
+        self.assertTrue(self.sync("xhigh", quit_desktop=quit_with_window_state_change))
+        self.assertEqual(self.events, ["quit", "open"])
+        self.assertEqual(json.loads(self.file.read_bytes()), dict(
+            self.original, defaultModelEffort="xhigh", alwaysStartWithDefaultModel=True,
+        ))
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.metadata.read_bytes(), before_metadata)
+        self.assertTrue(self.sync(""))
+        self.assertEqual(json.loads(self.file.read_bytes()), dict(self.original, alwaysStartWithDefaultModel=True))
+
+    def test_unchanged_opens_code_without_restart_or_write(self):
+        self.write(self.file, dict(self.original, defaultModelEffort="low", alwaysStartWithDefaultModel=True))
+        identity = self.file.stat().st_ino
+        self.assertFalse(self.sync("low"))
+        self.assertEqual(self.events, ["open"])
+        self.assertEqual(self.file.stat().st_ino, identity)
+
+    def test_automatic_sync_changes_effort_without_opening_closed_desktop(self):
+        self.running = False
+        self.assertTrue(self.sync("low", open_code=False))
+        self.assertEqual(json.loads(self.file.read_bytes())["defaultModelEffort"], "low")
+        self.assertFalse(self.sync("low", open_code=False))
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.running)
+
+    def test_automatic_sync_restarts_running_desktop_only_if_changed(self):
+        self.assertTrue(self.sync("medium", open_code=False))
+        self.assertEqual(json.loads(self.file.read_bytes())["defaultModelEffort"], "medium")
+        self.assertFalse(self.sync("medium", open_code=False))
+        self.assertEqual(self.events, ["quit", "open"])
+        self.assertTrue(self.running)
+
+    def test_confirmed_restart_refreshes_desktop_without_rewriting_matching_profile(self):
+        self.write(self.file, dict(self.original, defaultModelEffort="low", alwaysStartWithDefaultModel=True))
+        identity = self.file.stat().st_ino
+        for already_running, expected in ((True, ["quit", "open"]), (False, ["open"])):
+            with self.subTest(already_running=already_running):
+                self.running = already_running
+                self.events.clear()
+                self.assertFalse(self.sync("low", open_code=False, restart=True))
+                self.assertEqual(self.events, expected)
+                self.assertEqual(self.file.stat().st_ino, identity)
+
+    def test_confirmed_restart_revalidates_matching_profile_after_quit(self):
+        self.write(self.file, dict(self.original, defaultModelEffort="low", alwaysStartWithDefaultModel=True))
+
+        def quit_and_change_profile():
+            self.quit()
+            self.write(self.file, dict(self.original, defaultModelEffort="high", alwaysStartWithDefaultModel=True))
+
+        with self.assertRaisesRegex(desktop.DesktopSyncError, "changed during sync"):
+            self.sync("low", open_code=False, restart=True, quit_desktop=quit_and_change_profile)
+        self.assertEqual(self.events, ["quit"])
+        self.assertEqual(json.loads(self.file.read_bytes())["defaultModelEffort"], "high")
+
+    def test_reopen_failure_restores_exact_file_and_original_running_state(self):
+        before = self.file.read_bytes()
+
+        def reopen_later():
+            if self.events == ["quit"]:
+                self.events.append("failed")
+                raise OSError("Reopen failed")
+            self.assertEqual(self.file.read_bytes(), before)
+            self.reopen()
+
+        with self.assertRaisesRegex(desktop.DesktopSyncError, "previous configuration was restored"):
+            self.sync("high", reopen=reopen_later)
+        self.assertEqual(self.events, ["quit", "failed", "open"])
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_concurrent_change_and_stop_do_not_replace_profile(self):
+        concurrently_written = dict(self.original, uiProperty="another writer")
+
+        def concurrent_write():
+            self.quit()
+            self.write(self.file, concurrently_written)
+
+        with self.assertRaisesRegex(desktop.DesktopSyncError, "changed during sync"):
+            self.sync("high", quit_desktop=concurrent_write)
+        self.assertEqual(json.loads(self.file.read_bytes()), concurrently_written)
+        self.assertEqual(self.events, ["quit"])
+        self.running = True
+
+        def stop_while_quitting():
+            self.quit()
+            self.ready = False
+
+        with self.assertRaisesRegex(desktop.DesktopSyncError, "Start the Claude Copilot gateway"):
+            self.sync("high", quit_desktop=stop_while_quitting)
+        self.assertEqual(json.loads(self.file.read_bytes()), concurrently_written)
+
+    def test_policy_and_malformed_profile_fail_before_restart(self):
+        with self.subTest("device policy"):
+            self.managed.mkdir()
+            policy = self.managed / desktop.MANAGED_PROFILE
+            policy.touch()
+            with self.assertRaisesRegex(desktop.DesktopSyncError, "managed"):
+                self.sync("high")
+            policy.unlink()
+        with self.subTest("bootstrap configuration"):
+            self.write(self.file, dict(self.original, bootstrapUrl="https://example.com/config"))
+            with self.assertRaisesRegex(desktop.DesktopSyncError, "remote server"):
+                self.sync("high")
+        with self.subTest("symlinked profile"):
+            other = self.home / "other.json"
+            self.write(other, self.original)
+            self.file.unlink()
+            self.file.symlink_to(other)
+            with self.assertRaisesRegex(desktop.DesktopSyncError, "safely"):
+                self.sync("high")
+            self.assertEqual(json.loads(other.read_bytes()), self.original)
+        self.assertEqual(self.events, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
