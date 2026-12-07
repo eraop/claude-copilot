@@ -86,22 +86,26 @@ def _active_name(metadata):
         isinstance(entry, dict) and entry.get("id") == active for entry in entries
     ):
         raise DesktopProfileRequired(
-            "Claude Desktop has no valid active local profile. Apply your gateway configuration first."
+            "Claude Desktop has no valid active local profile. Set up Claude Desktop with the gateway first."
         )
     return f"{active}.json"
 
 
+def _reject_managed():
+    username = pwd.getpwuid(os.getuid()).pw_name
+    for path in (MANAGED_PREFERENCES / MANAGED_PROFILE, MANAGED_PREFERENCES / username / MANAGED_PROFILE):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise DesktopSyncError("Claude Desktop is managed by your organization. Sync needs a local profile.")
+
+
 @contextmanager
 def _active_profile(home):
-    username = pwd.getpwuid(os.getuid()).pw_name
     with ExitStack() as stack:
         try:
-            for path in (MANAGED_PREFERENCES / MANAGED_PROFILE, MANAGED_PREFERENCES / username / MANAGED_PROFILE):
-                try:
-                    path.lstat()
-                except FileNotFoundError:
-                    continue
-                raise DesktopSyncError("Claude Desktop is managed by your organization. Sync needs a local profile.")
+            _reject_managed()
             directory = _open_directory(stack, home)
             for component in ("Library", "Application Support", "Claude-3p"):
                 directory = _open_directory(stack, component, directory)
@@ -117,7 +121,7 @@ def _active_profile(home):
             profile = _read_json(library, name)
         except FileNotFoundError as error:
             raise DesktopProfileRequired(
-                "Claude Desktop has no active local gateway profile. Import and apply it once."
+                "Claude Desktop has no active local gateway profile. Set it up once."
             ) from error
         except OSError as error:
             raise DesktopSyncError("Could not read the active Claude Desktop configuration safely.") from error
@@ -256,3 +260,124 @@ def sync_desktop_effort(
             return changed
     except (OSError, SubprocessError) as error:
         raise DesktopSyncError("Could not sync reasoning effort and open Claude Desktop.") from error
+
+
+PROFILE_NAME = "Claude Copilot Gateway"
+_REMOTE_KEYS = ("bootstrapUrl", "bootstrapEnabled", "bootstrap", "hybridPointer", "inference")
+
+
+class DesktopSetupRequired(DesktopSyncError):
+    pass
+
+
+def _gateway_entry(library, metadata):
+    """Return the id and file of the library's Claude Copilot profile, preferring the applied one."""
+    entries = metadata.get("entries", [])
+    if not isinstance(entries, list):
+        raise DesktopSyncError("The Claude Desktop configuration library is malformed.")
+    found = []
+    for entry in entries:
+        identifier = entry.get("id") if isinstance(entry, dict) else None
+        try:
+            if not isinstance(identifier, str) or str(UUID(identifier)) != identifier:
+                continue
+            profile = _read_json(library, f"{identifier}.json")
+        except (ValueError, FileNotFoundError):
+            continue
+        if (profile.data.get("inferenceProvider") == "gateway"
+                and profile.data.get("inferenceGatewayBaseUrl") == f"http://{HOST}:{DESKTOP_PORT}"):
+            found.append((identifier, profile))
+    for identifier, profile in found:
+        if identifier == metadata.get("appliedId"):
+            return identifier, profile
+    return found[0] if found else (None, None)
+
+
+def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gateway_ready, home=None):
+    """Add or update the gateway profile in Claude Desktop's local library, apply it, and open Claude."""
+    home = Path.home() if home is None else Path(home)
+
+    def require_gateway():
+        if not gateway_ready():
+            raise DesktopSyncError("Start the Claude Copilot gateway before setting up Claude Desktop.")
+
+    try:
+        require_gateway()
+        with ExitStack() as stack:
+            _reject_managed()
+            directory = _open_directory(stack, home)
+            for component in ("Library", "Application Support"):
+                directory = _open_directory(stack, component, directory)
+            try:
+                directory = _open_directory(stack, "Claude-3p", directory)
+                mode = _read_json(directory, "claude_desktop_config.json")
+            except FileNotFoundError:
+                mode = None
+            if mode is None or mode.data.get("deploymentMode") != "3p":
+                raise DesktopSetupRequired(
+                    "Claude Desktop is not using third-party inference yet. Choose it once in Claude Desktop, "
+                    "or export the configuration and import it there."
+                )
+            try:
+                os.mkdir("configLibrary", 0o700, dir_fd=directory)
+            except FileExistsError:
+                pass
+            library = _open_directory(stack, "configLibrary", directory)
+            try:
+                metadata = _read_json(library, "_meta.json")
+            except FileNotFoundError:
+                metadata = None
+            meta = dict(metadata.data) if metadata else {}
+            if meta.get("hybridPointer"):
+                raise DesktopSyncError("The active Claude Desktop configuration is supplied by a remote server.")
+
+            identifier, existing = _gateway_entry(library, meta)
+            if existing is None:
+                identifier = str(uuid4())
+                meta["entries"] = [*meta.get("entries", []), {"id": identifier, "name": PROFILE_NAME}]
+                updated = dict(profile)
+            else:
+                updated = {key: value for key, value in existing.data.items() if key not in _REMOTE_KEYS}
+                updated.pop("defaultModelEffort", None)
+                updated.update(profile)
+            meta["appliedId"] = identifier
+            name = f"{identifier}.json"
+            unchanged = existing is not None and metadata is not None and (updated, meta) == (existing.data, metadata.data)
+
+            was_running = is_running()
+            if unchanged:
+                if not was_running:
+                    reopen()
+                return False
+
+            def verify():
+                require_gateway()
+                if is_running():
+                    raise DesktopSyncError("Claude Desktop is still running. Quit it before setting it up.")
+                for expected, file_name in ((metadata, "_meta.json"), (existing, name)):
+                    try:
+                        current = _read_json(library, file_name)
+                    except FileNotFoundError:
+                        current = None
+                    if (current and current.identity) != (expected and expected.identity):
+                        raise DesktopSyncError("The Claude Desktop configuration changed during setup. Try again.")
+
+            if was_running:
+                quit_desktop()
+            profile_raw = (json.dumps(updated, ensure_ascii=True, indent=2) + "\n").encode()
+            _replace_profile(library, name, profile_raw, updated, verify)
+            try:
+                meta_raw = (json.dumps(meta, ensure_ascii=True, indent=2) + "\n").encode()
+                _replace_profile(library, "_meta.json", meta_raw, meta, lambda: None)
+            except OSError:
+                if existing is None:
+                    os.unlink(name, dir_fd=library)
+                else:
+                    _replace_profile(library, name, existing.raw, existing.data, lambda: None)
+                if was_running:
+                    reopen()
+                raise
+            reopen()
+            return True
+    except (OSError, SubprocessError) as error:
+        raise DesktopSyncError("Could not set up Claude Desktop with the gateway configuration.") from error

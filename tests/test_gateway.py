@@ -12,8 +12,8 @@ import unittest
 from unittest.mock import patch
 
 
-OUTPUTS = Path(__file__).resolve().parents[1] / "outputs"
-sys.path.insert(0, str(OUTPUTS))
+SOURCES = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SOURCES))
 import claude_copilot as gateway
 
 
@@ -68,7 +68,7 @@ raise SystemExit(gateway.gateway_worker(sys.argv[3]))
                 "desktop": True, "token": PAT, "model": MODEL, "effort": effort, "models": models, **overrides,
             }, ensure_ascii=False) + "\n"
             with subprocess.Popen(
-                [sys.executable, "-B", "-c", startup, str(OUTPUTS), str(test_port), directory],
+                [sys.executable, "-B", "-c", startup, str(SOURCES), str(test_port), directory],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
             ) as process:
                 try:

@@ -40,18 +40,13 @@ Claude-3p/
 .claude-copilot-sync-*.tmp
 *.mobileconfig
 /exports/
-/outputs/**/*.json
 
-# Logs and packaged builds
+# Logs, build intermediates, and packaged builds
 logs/
 *.log
 *.log.*
+/build/
+/dist/
 *.app/
 *.dmg
 *.pkg
-/work/macos/python-expanded/
-/work/macos/stage/
-/work/macos/install-mount.*/
-/work/macos/pre-install-backup.*/
-/work/macos/swift-cache/
-/work/macos/manage_install

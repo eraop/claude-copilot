@@ -1,10 +1,11 @@
 #!/bin/sh
-app_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P) || exit 1
+# Run Claude Copilot from the source tree with a local Python 3 that includes Tkinter.
+sources=$(CDPATH= cd "$(dirname "$0")/../src" && pwd -P) || exit 1
 
 export TK_SILENCE_DEPRECATION=1
 for python in python3 /usr/bin/python3; do
     if "$python" -B -c 'import tkinter' >/dev/null 2>&1; then
-        exec "$python" -B "$app_dir/claude_copilot_gui.py"
+        exec "$python" -B "$sources/claude_copilot_gui.py"
     fi
 done
 

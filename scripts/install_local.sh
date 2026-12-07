@@ -1,12 +1,16 @@
 #!/bin/bash
+# Replace an installed Claude Copilot with a locally built disk image, keeping a backup of the old app.
+# Usage: scripts/install_local.sh <new-version> <installed-version>
+#   e.g. python3 macos/build_app.py && scripts/install_local.sh 1.0.16 1.0.15
 set -euo pipefail
 
-work=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+work="$root/build/macos"
 target_version="$1"
 expected_previous="$2"
 [[ "$target_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ "$expected_previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-image="$work/../../outputs/Claude Copilot $target_version.dmg"
+image="$root/dist/Claude-Copilot-$target_version.dmg"
 manager="$work/manage_install"
 destination='/Applications/Claude Copilot.app'
 bundle_id='com.claudecopilot.local'
@@ -42,6 +46,10 @@ cleanup() {
 trap cleanup EXIT
 
 test -f "$image"
+/bin/mkdir -p "$work"
+if [[ ! -x "$manager" ]]; then
+    /usr/bin/swiftc -O -module-cache-path "$work/swift-cache" "$root/macos/manage_install.swift" -o "$manager"
+fi
 test -x "$manager"
 test -d "$destination"
 test ! -L "$destination"

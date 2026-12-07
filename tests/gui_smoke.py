@@ -80,7 +80,8 @@ def descendants(widget):
 
 
 def check_layout(root, panel):
-    screen = (root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height())
+    surface = panel.surface
+    screen = (surface.winfo_rootx(), surface.winfo_rooty(), surface.winfo_width(), surface.winfo_height())
     x, y, width, height = screen
     assert (width, height) == (756, 374), screen
     left = 40
@@ -285,9 +286,9 @@ def start_and_check_desktop_sync(root, panel, desktop, open_process, outcome):
             open_process.assert_not_called()
             assert SYNC_ERROR in feedback, feedback
         if outcome == "failed":
-            await_event(root, panel.export_link.winfo_ismapped)
+            await_event(root, panel.desktop_link.winfo_ismapped)
         else:
-            assert not panel.export_link.winfo_ismapped()
+            assert not panel.desktop_link.winfo_ismapped()
         assert panel.start_button.instate(("!disabled",)) and panel.open_button.instate(("!disabled",))
         assert panel.state == "running" and panel.process is worker
         return worker
@@ -321,7 +322,7 @@ def stop_fixture_gateway(root, panel, worker):
     assert not worker.session.exists()
     assert panel.state == "idle" and panel.open_button.instate(("disabled",))
     assert panel.start_button.cget("text").strip() == "Start"
-    assert not panel.export_link.winfo_ismapped()
+    assert not panel.desktop_link.winfo_ismapped()
     check_gateway_card(panel, "Ready", MANUAL_MODEL, "High")
 
 
@@ -334,27 +335,59 @@ def check_exported_profile(profile):
     assert stat.S_IMODE(profile.stat().st_mode) == 0o600
 
 
+def check_setup_link(root, panel, desktop, open_process):
+    assert isinstance(panel.desktop_link, ui.ttk.Button)
+    assert panel.desktop_link.cget("text") == "Set Up Claude Desktop"
+    installed = []
+
+    def install(profile, *, is_running, quit_desktop, reopen, gateway_ready):
+        assert gateway_ready() and is_running()
+        assert profile["inferenceGatewayApiKey"] == LOCAL_KEY and profile["defaultModelEffort"] == "high"
+        installed.append(profile)
+        quit_desktop()
+        reopen()
+        if len(installed) == 2:
+            raise ui.DesktopSetupRequired(SYNC_ERROR)
+
+    open_process.reset_mock()
+    with patch.object(ui, "claude_desktop_running", return_value=True), \
+            patch.object(ui, "quit_claude_desktop") as quit_desktop, \
+            patch.object(ui, "install_desktop_profile", side_effect=install), \
+            patch.object(ui.messagebox, "askyesno", return_value=True) as prompt:
+        panel.desktop_link.invoke()
+        await_event(root, lambda: installed and not panel.syncing_desktop)
+        prompt.assert_called_once()
+        quit_desktop.assert_called_once_with(str(desktop))
+        assert open_process.call_args.args[0] == ["/usr/bin/open", "-a", str(desktop), "claude://code/new"]
+        assert panel.surface.itemcget(panel.feedback, "text").startswith("Claude Desktop now uses the gateway")
+        assert not panel.desktop_link.winfo_ismapped()
+        panel.settings_menu.invoke(ui.SETUP_DESKTOP_LABEL)
+        await_event(root, lambda: len(installed) == 2 and not panel.syncing_desktop)
+        assert panel.surface.itemcget(panel.feedback, "text") == SYNC_ERROR
+        await_event(root, panel.desktop_link.winfo_ismapped)
+
+
 def check_export_link(root, panel, save_dialog, destination, menu_dialog_args):
-    assert isinstance(panel.export_link, ui.ttk.Button)
-    assert "Export" in panel.export_link.cget("text")
+    assert isinstance(panel.desktop_link, ui.ttk.Button)
+    assert "Export" in panel.desktop_link.cget("text")
     feedback = panel.surface.itemcget(panel.feedback, "text")
     left, top, right, bottom = panel.surface.bbox(panel.feedback)
-    x, y = panel.export_link.winfo_x(), panel.export_link.winfo_y()
-    assert x >= left and x + panel.export_link.winfo_width() <= 466
-    assert (y >= bottom or (y >= top and x >= right)) and y + panel.export_link.winfo_height() <= 374
+    x, y = panel.desktop_link.winfo_x(), panel.desktop_link.winfo_y()
+    assert x >= left and x + panel.desktop_link.winfo_width() <= 466
+    assert (y >= bottom or (y >= top and x >= right)) and y + panel.desktop_link.winfo_height() <= 374
     save_dialog.reset_mock()
     save_dialog.return_value = ""
-    panel.export_link.invoke()
+    panel.desktop_link.invoke()
     assert save_dialog.call_args_list == [menu_dialog_args]
     assert panel.surface.itemcget(panel.feedback, "text") == feedback
-    assert panel.export_link.winfo_ismapped() and not destination.exists()
+    assert panel.desktop_link.winfo_ismapped() and not destination.exists()
 
     save_dialog.reset_mock()
     save_dialog.return_value = str(destination)
-    panel.export_link.invoke()
+    panel.desktop_link.invoke()
     assert save_dialog.call_args_list == [menu_dialog_args]
     check_exported_profile(destination)
-    await_event(root, lambda: not panel.export_link.winfo_ismapped())
+    await_event(root, lambda: not panel.desktop_link.winfo_ismapped())
 
 
 def check_worker_buttons(root, panel, home):
@@ -387,7 +420,7 @@ def check_worker_buttons(root, panel, home):
         assert panel.open_button.instate(("!disabled",))
         assert panel.model.get() == MANUAL_MODEL
         check_gateway_card(panel, "Running", MANUAL_MODEL, "High", ENDPOINT)
-        panel.settings_menu.invoke(0)
+        panel.settings_menu.invoke(ui.EXPORT_DESKTOP_LABEL)
         menu_dialog_args = save_dialog.call_args
         check_exported_profile(profile)
         assert "defaultModelEffort" not in ui.desktop_profile(worker.session / "settings.json")
@@ -398,19 +431,20 @@ def check_worker_buttons(root, panel, home):
         for outcome in ("unchanged", "declined", "managed", "failed"):
             worker = start_and_check_desktop_sync(root, panel, desktop, open_process, outcome)
             if outcome == "failed":
+                check_setup_link(root, panel, desktop, open_process)
                 check_export_link(root, panel, save_dialog, home / "fixture link export.json", menu_dialog_args)
                 with patch.object(ui, "claude_desktop_running", return_value=True), \
                         patch.object(ui, "quit_claude_desktop"), \
                         patch.object(ui, "sync_desktop_effort", side_effect=ui.DesktopProfileRequired(SYNC_ERROR)):
                     panel.sync_buttons()
                     panel.settings_menu.invoke(ui.SYNC_DESKTOP_LABEL)
-                    await_event(root, panel.export_link.winfo_ismapped)
+                    await_event(root, panel.desktop_link.winfo_ismapped)
             stop_fixture_gateway(root, panel, worker)
 
 
 def check_uninitialized(root, panel):
     check_start_color(root, panel, enabled=False)
-    assert not panel.export_link.winfo_ismapped()
+    assert not panel.desktop_link.winfo_ismapped()
     assert panel.model_entry.instate(("disabled",)) and panel.effort_entry.instate(("disabled",))
     assert panel.open_button.instate(("disabled",))
     check_gateway_card(panel, "Not initialized")

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import claude_copilot_desktop as desktop
 
 
@@ -176,6 +176,79 @@ class DesktopSyncTest(unittest.TestCase):
             self.assertEqual(json.loads(other.read_bytes()), self.original)
         self.assertEqual(self.events, [])
 
+
+    def install(self, effort="high"):
+        profile = {
+            "inferenceProvider": "gateway", "inferenceCredentialKind": "static",
+            "inferenceGatewayBaseUrl": f"http://{desktop.HOST}:{desktop.DESKTOP_PORT}",
+            "inferenceGatewayAuthScheme": "bearer", "inferenceGatewayApiKey": "new-local-key",
+            "alwaysStartWithDefaultModel": True,
+        }
+        if effort:
+            profile["defaultModelEffort"] = effort
+        return desktop.install_desktop_profile(
+            profile, home=self.home, is_running=lambda: self.running, quit_desktop=self.quit,
+            reopen=self.reopen, gateway_ready=lambda: self.ready,
+        )
+
+    def test_install_updates_existing_gateway_profile_in_place(self):
+        self.write(self.file, dict(self.original, defaultModelEffort="low", inference={"remote": True}))
+        self.assertTrue(self.install(""))
+        self.assertEqual(self.events, ["quit", "open"])
+        saved = json.loads(self.file.read_bytes())
+        self.assertEqual(saved["inferenceGatewayApiKey"], "new-local-key")
+        self.assertEqual(saved["uiProperty"], self.original["uiProperty"])
+        self.assertNotIn("defaultModelEffort", saved)
+        self.assertNotIn("inference", saved)
+        self.assertEqual(len(json.loads(self.metadata.read_bytes())["entries"]), 1)
+        self.assertEqual(sorted(path.name for path in self.library.iterdir()), sorted([self.file.name, "_meta.json"]))
+
+        identity = self.file.stat().st_ino
+        self.assertFalse(self.install(""))
+        self.assertEqual(self.file.stat().st_ino, identity)
+        self.assertEqual(self.events, ["quit", "open"])
+
+    def test_install_adds_and_applies_new_entry_beside_other_profiles(self):
+        other = "604f102c-4462-4455-a4b5-5d5f33299caf"
+        self.file.unlink()
+        self.write(self.library / f"{other}.json", {})
+        self.write(self.metadata, {"appliedId": other, "entries": [{"id": other, "name": "Default"}]})
+        self.running = False
+        self.assertTrue(self.install())
+        self.assertEqual(self.events, ["open"])
+        metadata = json.loads(self.metadata.read_bytes())
+        applied = metadata["appliedId"]
+        self.assertNotEqual(applied, other)
+        self.assertEqual(metadata["entries"][-1], {"id": applied, "name": desktop.PROFILE_NAME})
+        created = self.library / f"{applied}.json"
+        self.assertEqual(json.loads(created.read_bytes())["defaultModelEffort"], "high")
+        self.assertEqual(created.stat().st_mode & 0o777, 0o600)
+        with desktop._active_profile(self.home) as (active, _):
+            self.assertEqual(active.name, created.name)
+
+    def test_install_creates_missing_library(self):
+        for path in self.library.iterdir():
+            path.unlink()
+        self.library.rmdir()
+        self.assertTrue(self.install())
+        applied = json.loads(self.metadata.read_bytes())["appliedId"]
+        self.assertTrue((self.library / f"{applied}.json").is_file())
+        self.assertEqual(self.library.stat().st_mode & 0o777, 0o700)
+
+    def test_install_requires_third_party_mode_and_running_gateway(self):
+        before = self.file.read_bytes()
+        self.write(self.mode, {"deploymentMode": "1p"})
+        with self.assertRaises(desktop.DesktopSetupRequired):
+            self.install()
+        self.mode.unlink()
+        with self.assertRaises(desktop.DesktopSetupRequired):
+            self.install()
+        self.write(self.mode, {"deploymentMode": "3p"})
+        self.ready = False
+        with self.assertRaisesRegex(desktop.DesktopSyncError, "Start the Claude Copilot gateway"):
+            self.install()
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.file.read_bytes(), before)
 
 if __name__ == "__main__":
     unittest.main()

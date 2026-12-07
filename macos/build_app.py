@@ -1,5 +1,15 @@
-"""Assemble the verified Python.org runtime and local gateway as a macOS app."""
+"""Build Claude Copilot.app and its disk image from the source tree and the Python.org runtime.
 
+Run from anywhere with the macOS system Python and the Xcode Command Line Tools:
+
+    python3 macos/build_app.py            # download and verify Python, build the app, write the DMG
+    python3 macos/build_app.py --refresh  # update the code inside an existing staged app, rewrite the DMG
+
+Intermediate files go to build/macos and the disk image to dist/.
+"""
+
+import argparse
+import hashlib
 import os
 from pathlib import Path
 import plistlib
@@ -8,8 +18,15 @@ import shutil
 import subprocess
 
 
-BUILD = Path(__file__).resolve().parent
-ROOT = BUILD.parent.parent
+MACOS = Path(__file__).resolve().parent
+ROOT = MACOS.parent
+SOURCES = ROOT / "src"
+BUILD = ROOT / "build" / "macos"
+DIST = ROOT / "dist"
+PYTHON_VERSION = "3.14.10"
+PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-macos11.pkg"
+PYTHON_SHA256 = "286c7018aa2730f6747ca433dccdc2b31be45f078a9ea0ffa44d5f06368fd2d7"
+PYTHON_PKG = BUILD / f"python-{PYTHON_VERSION}.pkg"
 EXPANDED = BUILD / "python-expanded"
 STAGE = BUILD / "stage"
 APP = STAGE / "Claude Copilot.app"
@@ -19,6 +36,8 @@ FRAMEWORK = CONTENTS / "Frameworks" / "Python.framework"
 RUNTIME = FRAMEWORK / "Versions" / "3.14"
 APP_VERSION = "1.0.16"
 BUILD_VERSION = "17"
+DMG = DIST / f"Claude-Copilot-{APP_VERSION}.dmg"
+SOURCE_FILES = ("claude_copilot.py", "claude_copilot_desktop.py", "claude_copilot_gui.py", "claude_copilot_token.py")
 ICON_RESOURCE = "ClaudeCopilotLogo.icns"
 INSTALL_PATH = "/Library/Frameworks/Python.framework/"
 SYSTEM_PATHS = ("/usr/lib/", "/System/Library/")
@@ -104,14 +123,15 @@ def sign_app():
 
 
 def install_app_code():
-    for script in ("claude_copilot.py", "claude_copilot_desktop.py", "claude_copilot_gui.py", "claude_copilot_token.py"):
-        shutil.copy2(ROOT / "outputs" / script, RESOURCES / script)
-    shutil.copytree(ROOT / "outputs" / "assets", RESOURCES / "assets", dirs_exist_ok=True)
-    shutil.copy2(BUILD / "ClaudeCopilot.icns", RESOURCES / ICON_RESOURCE)
+    for script in SOURCE_FILES:
+        shutil.copy2(SOURCES / script, RESOURCES / script)
+    shutil.copytree(SOURCES / "assets", RESOURCES / "assets", dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".DS_Store"))
+    shutil.copy2(MACOS / "ClaudeCopilot.icns", RESOURCES / ICON_RESOURCE)
     helper = CONTENTS / "Helpers" / "CopilotTransport"
     helper.parent.mkdir(exist_ok=True)
     run("clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64",
-        "-mmacosx-version-min=11.0", BUILD / "copilot_transport.m", "-framework", "Foundation",
+        "-mmacosx-version-min=11.0", MACOS / "copilot_transport.m", "-framework", "Foundation",
         "-o", helper)
     sign(helper)
 
@@ -120,11 +140,14 @@ def compile_launcher():
     launcher = CONTENTS / "MacOS" / "ClaudeCopilot"
     run("clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64",
         "-mmacosx-version-min=11.0", "-I", RUNTIME / "Headers",
-        ROOT / "work" / "claude_copilot_launcher.m", RUNTIME / "Python", "-framework", "Cocoa",
+        MACOS / "launcher.m", RUNTIME / "Python", "-framework", "Cocoa",
         "-Wl,-rpath,@executable_path/../Frameworks", "-o", launcher)
 
 
 def refresh_app():
+    # Bytecode written by running the bundled interpreter would break the framework's seal.
+    for cache in tuple(FRAMEWORK.rglob("__pycache__")):
+        shutil.rmtree(cache)
     install_app_code()
     compile_launcher()
     info = CONTENTS / "Info.plist"
@@ -140,7 +163,38 @@ def refresh_app():
     print(APP)
 
 
+def fetch_runtime():
+    """Download the Python.org installer once, verify its checksum, and expand its payloads."""
+    BUILD.mkdir(parents=True, exist_ok=True)
+    if not PYTHON_PKG.is_file():
+        partial = PYTHON_PKG.with_suffix(".partial")
+        run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3", "--output", partial, PYTHON_URL)
+        partial.replace(PYTHON_PKG)
+    digest = hashlib.sha256()
+    with PYTHON_PKG.open("rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != PYTHON_SHA256:
+        PYTHON_PKG.unlink()
+        raise RuntimeError(f"{PYTHON_PKG.name} failed SHA-256 verification. Run the build again.")
+    if not (EXPANDED / "Python_Framework.pkg" / "Payload" / "Versions" / "3.14").is_dir():
+        shutil.rmtree(EXPANDED, ignore_errors=True)
+        run("pkgutil", "--expand-full", PYTHON_PKG, EXPANDED)
+
+
+def package_dmg():
+    shortcut = STAGE / "Applications"
+    if not shortcut.is_symlink():
+        shortcut.symlink_to("/Applications", target_is_directory=True)
+    DIST.mkdir(exist_ok=True)
+    run("hdiutil", "create", "-quiet", "-ov", "-volname", "Claude Copilot", "-srcfolder", STAGE,
+        "-format", "UDZO", DMG)
+    run("hdiutil", "verify", "-quiet", DMG)
+    print(DMG)
+
+
 def build():
+    shutil.rmtree(STAGE, ignore_errors=True)
     RESOURCES.mkdir(parents=True)
     (CONTENTS / "MacOS").mkdir()
     FRAMEWORK.parent.mkdir()
@@ -158,7 +212,7 @@ def build():
     license_source = EXPANDED / "Python_Applications.pkg" / "Payload" / "Python 3.14" / "License.rtf"
     shutil.copy2(license_source, RESOURCES / "Python-License.rtf")
     (RESOURCES / "Runtime-Notice.txt").write_text(
-        "This app embeds Python 3.14.10 from the Python Software Foundation's macOS installer.\n"
+        f"This app embeds Python {PYTHON_VERSION} from the Python Software Foundation's macOS installer.\n"
         "The Python framework's dynamic-library paths were relocated for this app.\n"
         "Optional installer components and test modules were excluded.\n"
         "See Python-License.rtf for the Python and bundled library licenses.\n",
@@ -189,9 +243,24 @@ def build():
     sign_app()
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Build Claude Copilot.app and its disk image.")
+    parser.add_argument("--refresh", action="store_true",
+                        help="update the code inside an existing build/macos/stage app instead of rebuilding it")
+    args = parser.parse_args()
+    if args.refresh:
+        if not CONTENTS.is_dir():
+            parser.error(f"{APP} does not exist. Run a full build first.")
+        refresh_app()
+    else:
+        fetch_runtime()
+        build()
+    package_dmg()
+
+
 if __name__ == "__main__":
     try:
-        build()
+        main()
     except subprocess.CalledProcessError as error:
         print(error.output, end="")
         raise

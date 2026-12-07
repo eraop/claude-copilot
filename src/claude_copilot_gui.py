@@ -19,7 +19,8 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 import uuid
 
 import claude_copilot as gateway
-from claude_copilot_desktop import DesktopProfileRequired, DesktopSyncError, sync_desktop_effort
+from claude_copilot_desktop import (DesktopProfileRequired, DesktopSetupRequired, DesktopSyncError,
+                                    install_desktop_profile, sync_desktop_effort)
 import claude_copilot_token as token_store
 
 try:
@@ -67,6 +68,10 @@ FONT = "Avenir Next"
 TEXT_SIZE = 11
 BUTTON_HEIGHT = 34
 SYNC_DESKTOP_LABEL = "Sync Effort and Reopen Claude Code"
+SETUP_DESKTOP_LABEL = "Set Up Claude Desktop"
+EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration…"
+CLEAR_TOKEN_LABEL = "Clear Saved Token…"
+DESKTOP_LINKS = {"setup": "Set Up Claude Desktop", "export": "Export Configuration…"}
 
 
 def rgb(color):
@@ -285,18 +290,39 @@ class ControlPanel:
             root.createcommand("::tk::mac::Quit", self.close)
         root.after(75, self.poll)
 
+    @staticmethod
+    def extend_under_titlebar(root):
+        """Draw the window background under a transparent macOS title bar; return the bar's height."""
+        if sys.platform != "darwin":
+            return 0
+        root.update_idletasks()
+        inset = root.winfo_rooty() - root.winfo_y()
+        try:
+            mask = root.wm_attributes("-stylemask")
+            if "fullsizecontentview" not in mask:
+                root.wm_attributes("-stylemask", (*mask, "fullsizecontentview"))
+        except tk.TclError:  # Tk 8.6 cannot extend content under the title bar.
+            return 0
+        return max(inset, 0)
+
     def create_window(self):
         root = self.root
         root.title("Claude Copilot")
         root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         root.resizable(False, False)
+        height = WINDOW_HEIGHT + self.extend_under_titlebar(root)
+        x = max((root.winfo_screenwidth() - WINDOW_WIDTH) // 2, 0)
+        y = max((root.winfo_screenheight() - height) // 2, 0)
+        root.geometry(f"{WINDOW_WIDTH}x{height}+{x}+{y}")
+        titlebar_height = height - WINDOW_HEIGHT
         self.theme = WindowTheme(root)
         images = self.theme.images
 
         menu = tk.Menu(root)
         settings = tk.Menu(menu, tearoff=False)
-        settings.add_command(label="Export Claude Desktop Configuration…", command=self.export_desktop_profile)
-        settings.add_command(label="Clear Saved Token…", command=self.forget_token)
+        settings.add_command(label=SETUP_DESKTOP_LABEL, command=self.setup_desktop)
+        settings.add_command(label=EXPORT_DESKTOP_LABEL, command=self.export_desktop_profile)
+        settings.add_command(label=CLEAR_TOKEN_LABEL, command=self.forget_token)
         settings.add_separator()
         settings.add_command(label=SYNC_DESKTOP_LABEL, command=self.sync_desktop, accelerator="Command+Shift+O")
         if sys.platform == "darwin":
@@ -305,10 +331,15 @@ class ControlPanel:
         root.configure(menu=menu)
         self.settings_menu = settings
 
+        # The title bar strip and the content surface show adjacent slices of one background image.
+        if titlebar_height:
+            titlebar = tk.Canvas(root, height=titlebar_height, bg=BG, highlightthickness=0, borderwidth=0)
+            titlebar.pack(fill="x")
+            titlebar.create_image(0, 0, image=images["background"], anchor="nw")
         surface = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
         surface.pack(fill="both", expand=True)
         self.surface = surface
-        surface.create_image(0, 0, image=images["background"], anchor="nw")
+        surface.create_image(0, -titlebar_height, image=images["background"], anchor="nw")
         surface.create_image(CONTENT_LEFT, 34, image=images["gateway-brand"], anchor="w")
 
         initialize_width = 112
@@ -346,9 +377,8 @@ class ControlPanel:
         surface.create_oval(46.4, 294.6, 47.6, 295.8, fill=ERROR, outline="", tags="feedback-error")
         surface.create_line(44, 292, 46, 294, 50, 290, fill=SUCCESS, width=1.4,
                             capstyle="round", joinstyle="round", tags="feedback-success")
-        self.export_link = ttk.Button(surface, text="Export Configuration…", style="ExportLink.TButton",
-                                      cursor="hand2", command=self.export_desktop_profile)
-        self.export_link.bind("<Return>", lambda _event: self.export_link.invoke())
+        self.desktop_link = ttk.Button(surface, style="ExportLink.TButton", cursor="hand2")
+        self.desktop_link.bind("<Return>", lambda _event: self.desktop_link.invoke())
         self.note("Initialize to validate and save your GitHub token on this Mac.")
         self.create_gateway_card()
 
@@ -431,7 +461,7 @@ class ControlPanel:
     def toggle_token(self):
         self.mask_token(visible=bool(self.token_entry.cget("show")))
 
-    def note(self, text, error=False, *, success=False, show_export=False):
+    def note(self, text, error=False, *, success=False, link=None):
         surface = self.surface
         icon = error or success
         inset = 24 if icon else 0
@@ -441,16 +471,18 @@ class ControlPanel:
                               state="normal" if icon else "hidden")
         surface.itemconfigure("feedback-error", state="normal" if error else "hidden")
         surface.itemconfigure("feedback-success", state="normal" if success and not error else "hidden")
-        if not show_export:
-            self.export_link.place_forget()
+        if link is None:
+            self.desktop_link.place_forget()
             return
+        action = self.setup_desktop if link == "setup" else self.export_desktop_profile
+        self.desktop_link.configure(text=DESKTOP_LINKS[link], command=action)
         _, top, right, bottom = surface.bbox(self.feedback)
         link_x = right + 8
         if (bottom - top <= self.feedback_font.metrics("linespace") + 2
-                and link_x + self.export_link.winfo_reqwidth() <= CONTENT_LEFT + FORM_WIDTH):
-            self.export_link.place(x=link_x, y=top)
+                and link_x + self.desktop_link.winfo_reqwidth() <= CONTENT_LEFT + FORM_WIDTH):
+            self.desktop_link.place(x=link_x, y=top)
         else:
-            self.export_link.place(x=CONTENT_LEFT + inset, y=bottom + 3)
+            self.desktop_link.place(x=CONTENT_LEFT + inset, y=bottom + 3)
 
     def sync_buttons(self):
         available = not self.syncing_desktop and not self.closing
@@ -479,8 +511,9 @@ class ControlPanel:
                                     image=images[icon if enabled else f"{icon}-disabled"])
         self.open_button.configure(state="normal" if running else "disabled",
                                    image=images["external" if running else "external-disabled"])
-        self.settings_menu.entryconfigure(0, state="normal" if running else "disabled")
-        self.settings_menu.entryconfigure(1, state="normal" if editing else "disabled")
+        for label in (SETUP_DESKTOP_LABEL, EXPORT_DESKTOP_LABEL):
+            self.settings_menu.entryconfigure(label, state="normal" if running else "disabled")
+        self.settings_menu.entryconfigure(CLEAR_TOKEN_LABEL, state="normal" if editing else "disabled")
         can_sync = running and claude_desktop_running is not None and quit_claude_desktop is not None
         self.settings_menu.entryconfigure(SYNC_DESKTOP_LABEL, state="normal" if can_sync else "disabled")
         self.sync_gateway_card()
@@ -720,17 +753,18 @@ class ControlPanel:
         threading.Thread(target=self.perform_desktop_sync,
                          args=(desktop, self.process, self.active_effort, open_code), daemon=True).start()
 
-    def perform_desktop_sync(self, desktop, process, effort, open_code):
-        def quit_current_desktop():
-            try:
-                quit_claude_desktop(str(desktop))
-            except OSError as error:
-                raise DesktopSyncError(str(error)) from error
+    @staticmethod
+    def quit_desktop(desktop):
+        try:
+            quit_claude_desktop(str(desktop))
+        except OSError as error:
+            raise DesktopSyncError(str(error)) from error
 
-        show_export = False
+    def perform_desktop_sync(self, desktop, process, effort, open_code):
+        link = None
         try:
             changed = sync_desktop_effort(
-                effort, is_running=claude_desktop_running, quit_desktop=quit_current_desktop,
+                effort, is_running=claude_desktop_running, quit_desktop=lambda: self.quit_desktop(desktop),
                 reopen=lambda: launch_claude_desktop(desktop, open_code=open_code),
                 gateway_ready=lambda: self.process is process and process.poll() is None,
                 open_code=open_code,
@@ -739,7 +773,7 @@ class ControlPanel:
         except DesktopSyncError as error:
             message = str(error) if open_code else f"Gateway running. Effort sync failed. {error}"
             failed = True
-            show_export = isinstance(error, DesktopProfileRequired)
+            link = "setup" if isinstance(error, DesktopProfileRequired) else None
         else:
             effort_label = EFFORT_LABELS.get(effort, AUTO_EFFORT)
             if open_code:
@@ -748,7 +782,49 @@ class ControlPanel:
             else:
                 message = f"Gateway running. Claude Desktop reopened with {effort_label} effort."
             failed = False
-        self.events.put(("desktop-sync", message, (failed, show_export)))
+        self.events.put(("desktop-sync", message, (failed, link)))
+
+    def setup_desktop(self):
+        if self.state != "running" or self.session is None or self.syncing_desktop or self.closing:
+            return
+        desktop = find_claude_desktop()
+        if desktop is None:
+            self.note("Claude Desktop was not found. Move Claude.app to Applications.", True, link="export")
+            return
+        if claude_desktop_running is None or quit_claude_desktop is None:
+            self.note("Use the installed macOS app to set up Claude Desktop.", True, link="export")
+            return
+        try:
+            profile = desktop_profile(Path(self.session.name) / "settings.json", self.active_effort)
+        except (KeyError, TypeError, ValueError, OSError):
+            self.note("Could not read the gateway configuration. Restart the gateway and try again.", True)
+            return
+        if claude_desktop_running() and not messagebox.askyesno(
+            SETUP_DESKTOP_LABEL,
+            "Restart Claude Desktop now to apply the Claude Copilot gateway configuration?",
+            detail="Claude Desktop will reopen in Claude Code.", default="yes", parent=self.root,
+        ):
+            self.note("Claude Desktop setup postponed.", link="setup")
+            return
+        self.syncing_desktop = True
+        self.note("Setting up Claude Desktop…")
+        self.sync_buttons()
+        threading.Thread(target=self.perform_desktop_setup, args=(desktop, self.process, profile),
+                         daemon=True).start()
+
+    def perform_desktop_setup(self, desktop, process, profile):
+        link = None
+        try:
+            install_desktop_profile(
+                profile, is_running=claude_desktop_running, quit_desktop=lambda: self.quit_desktop(desktop),
+                reopen=lambda: launch_claude_desktop(desktop),
+                gateway_ready=lambda: self.process is process and process.poll() is None,
+            )
+            message, failed = "Claude Desktop now uses the gateway. Opened Claude Code.", False
+        except DesktopSyncError as error:
+            message, failed = str(error), True
+            link = "export" if isinstance(error, DesktopSetupRequired) else "setup"
+        self.events.put(("desktop-sync", message, (failed, link)))
 
     def export_desktop_profile(self):
         destination = filedialog.asksaveasfilename(
@@ -766,7 +842,7 @@ class ControlPanel:
             self.note("Exported. In Claude Desktop, import and apply it in Configure Third-Party Inference.")
         except (KeyError, TypeError, ValueError, OSError):
             self.note("Could not export the configuration. Check the save location and gateway status.", True,
-                      show_export=self.state == "running" and self.session is not None)
+                      link="export" if self.state == "running" and self.session is not None else None)
 
     def stop(self):
         if self.process is None or self.state == "stopping" or self.syncing_desktop:
@@ -840,8 +916,8 @@ class ControlPanel:
                     self.remember_token(message)
             elif event == "desktop-sync":
                 self.syncing_desktop = False
-                failed, show_export = details
-                self.note(result, failed, success=not failed, show_export=show_export and not self.closing)
+                failed, link = details
+                self.note(result, failed, success=not failed, link=None if self.closing else link)
                 if self.closing:
                     self.stop()
             self.sync_buttons()
