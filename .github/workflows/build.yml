@@ -17,6 +17,9 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -43,10 +46,74 @@ jobs:
           key: python-org-${{ hashFiles('macos/build_app.py') }}
           restore-keys: python-org-
 
-      - name: Build the app and disk image
-        # The system Python is enough to run the build script; the app embeds its own runtime.
+      - name: Build a development disk image
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: /usr/bin/python3 -B macos/build_app.py
+
+      - name: Build a Developer ID signed disk image
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          /usr/bin/python3 -B macos/build_app.py
+          : "${MACOS_CERTIFICATE_BASE64:?Configure the MACOS_CERTIFICATE_BASE64 secret}"
+          : "${MACOS_CERTIFICATE_PASSWORD:?Configure the MACOS_CERTIFICATE_PASSWORD secret}"
+          : "${APPLE_TEAM_ID:?Configure the APPLE_TEAM_ID secret}"
+
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/claude-copilot-signing.XXXXXX")
+          certificate="$signing_dir/developer-id.p12"
+          keychain="$signing_dir/release.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -rf "$signing_dir"' EXIT
+
+          printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 -D > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" -f pkcs12 -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$certificate"
+          unset MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk -v team="$APPLE_TEAM_ID" \
+            '/"Developer ID Application: / && index($0, "(" team ")\"") {print $2}')
+          if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo "::error::The certificate must contain one valid Developer ID Application identity for APPLE_TEAM_ID."
+            exit 1
+          fi
+          /usr/bin/python3 -B macos/build_app.py --signing-identity "$identity"
+
+      - name: Notarize and verify the release disk image
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          : "${APPLE_ID:?Configure the APPLE_ID secret}"
+          : "${APPLE_TEAM_ID:?Configure the APPLE_TEAM_ID secret}"
+          : "${APPLE_APP_SPECIFIC_PASSWORD:?Configure the APPLE_APP_SPECIFIC_PASSWORD secret}"
+
+          image="dist/Claude-Copilot-${GITHUB_REF_NAME#v}.dmg"
+          response=$(mktemp "$RUNNER_TEMP/claude-copilot-notary.XXXXXX")
+          trap 'rm -f "$response"' EXIT
+          notary_args=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD")
+          if ! xcrun notarytool submit "$image" "${notary_args[@]}" --wait --timeout 30m --output-format json > "$response" \
+            || [[ "$(plutil -extract status raw -o - "$response")" != Accepted ]]; then
+            echo "::error::Apple notarization did not accept the disk image."
+            cat "$response"
+            if submission_id=$(plutil -extract id raw -o - "$response" 2>/dev/null); then
+              xcrun notarytool log "$submission_id" "${notary_args[@]}" || true
+            fi
+            exit 1
+          fi
+          xcrun stapler staple "$image"
+          xcrun stapler validate "$image"
+
+      - name: Generate disk image checksums
+        run: |
           cd dist
           for image in *.dmg; do shasum -a 256 "$image" > "$image.sha256"; done
           ls -l

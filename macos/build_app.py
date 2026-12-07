@@ -36,6 +36,7 @@ FRAMEWORK = CONTENTS / "Frameworks" / "Python.framework"
 RUNTIME = FRAMEWORK / "Versions" / "3.14"
 APP_VERSION = "1.0.16"
 BUILD_VERSION = "17"
+BUNDLE_IDENTIFIER = "com.claudecopilot.local"
 DMG = DIST / f"Claude-Copilot-{APP_VERSION}.dmg"
 SOURCE_FILES = ("claude_copilot.py", "claude_copilot_desktop.py", "claude_copilot_gui.py", "claude_copilot_token.py")
 ICON_RESOURCE = "ClaudeCopilotLogo.icns"
@@ -90,8 +91,9 @@ def relocate(path):
         run("install_name_tool", *changes, path)
 
 
-def sign(path):
-    run("codesign", "--force", "--sign", "-", "--timestamp=none", path)
+def sign(path, identity):
+    options = ("--timestamp=none",) if identity == "-" else ("--timestamp", "--options", "runtime")
+    run("codesign", "--force", "--sign", identity, *options, path)
 
 
 def prune_toolkit_development_files():
@@ -105,16 +107,16 @@ def prune_toolkit_development_files():
                         path.unlink()
 
 
-def sign_app():
+def sign_app(identity):
     for binary in machos(FRAMEWORK):
         if binary.suffix in (".dylib", ".so") or binary.parent.name == "bin":
-            sign(binary)
+            sign(binary, identity)
     nested = (path for path in FRAMEWORK.rglob("*") if path.is_dir() and not path.is_symlink()
               and path.suffix in (".app", ".framework"))
     for bundle in sorted(nested, key=lambda path: len(path.parts), reverse=True):
-        sign(bundle)
-    sign(FRAMEWORK)
-    sign(APP)
+        sign(bundle, identity)
+    sign(FRAMEWORK, identity)
+    sign(APP, identity)
     run("codesign", "--verify", "--deep", "--strict", APP)
     shortcut = STAGE / "Applications"
     if not shortcut.is_symlink():
@@ -122,7 +124,7 @@ def sign_app():
     print(APP)
 
 
-def install_app_code():
+def install_app_code(identity):
     for script in SOURCE_FILES:
         shutil.copy2(SOURCES / script, RESOURCES / script)
     shutil.copytree(SOURCES / "assets", RESOURCES / "assets", dirs_exist_ok=True,
@@ -133,7 +135,7 @@ def install_app_code():
     run("clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64",
         "-mmacosx-version-min=11.0", MACOS / "copilot_transport.m", "-framework", "Foundation",
         "-o", helper)
-    sign(helper)
+    sign(helper, identity)
 
 
 def compile_launcher():
@@ -148,7 +150,7 @@ def refresh_app():
     # Bytecode written by running the bundled interpreter would break the framework's seal.
     for cache in tuple(FRAMEWORK.rglob("__pycache__")):
         shutil.rmtree(cache)
-    install_app_code()
+    install_app_code("-")
     compile_launcher()
     info = CONTENTS / "Info.plist"
     metadata = plistlib.loads(info.read_bytes())
@@ -158,7 +160,7 @@ def refresh_app():
     metadata.update(CFBundleShortVersionString=APP_VERSION, CFBundleVersion=BUILD_VERSION,
                     CFBundleIconFile=ICON_RESOURCE, CFBundleDevelopmentRegion="en", CFBundleLocalizations=["en"])
     info.write_bytes(plistlib.dumps(metadata))
-    sign(APP)
+    sign(APP, "-")
     run("codesign", "--verify", "--deep", "--strict", APP)
     print(APP)
 
@@ -182,18 +184,21 @@ def fetch_runtime():
         run("pkgutil", "--expand-full", PYTHON_PKG, EXPANDED)
 
 
-def package_dmg():
+def package_dmg(identity):
     shortcut = STAGE / "Applications"
     if not shortcut.is_symlink():
         shortcut.symlink_to("/Applications", target_is_directory=True)
     DIST.mkdir(exist_ok=True)
     run("hdiutil", "create", "-quiet", "-ov", "-volname", "Claude Copilot", "-srcfolder", STAGE,
         "-format", "UDZO", DMG)
+    if identity != "-":
+        run("codesign", "--sign", identity, "--timestamp", "--identifier", f"{BUNDLE_IDENTIFIER}.dmg", DMG)
+        run("codesign", "--verify", "--strict", DMG)
     run("hdiutil", "verify", "-quiet", DMG)
     print(DMG)
 
 
-def build():
+def build(identity):
     shutil.rmtree(STAGE, ignore_errors=True)
     RESOURCES.mkdir(parents=True)
     (CONTENTS / "MacOS").mkdir()
@@ -208,7 +213,7 @@ def build():
     for cache in tuple(standard_library.rglob("__pycache__")):
         shutil.rmtree(cache)
 
-    install_app_code()
+    install_app_code(identity)
     license_source = EXPANDED / "Python_Applications.pkg" / "Payload" / "Python 3.14" / "License.rtf"
     shutil.copy2(license_source, RESOURCES / "Python-License.rtf")
     (RESOURCES / "Runtime-Notice.txt").write_text(
@@ -223,7 +228,7 @@ def build():
         "CFBundleDisplayName": "Claude Copilot",
         "CFBundleExecutable": "ClaudeCopilot",
         "CFBundleIconFile": ICON_RESOURCE,
-        "CFBundleIdentifier": "com.claudecopilot.local",
+        "CFBundleIdentifier": BUNDLE_IDENTIFIER,
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleLocalizations": ["en"],
         "CFBundleName": "Claude Copilot",
@@ -240,22 +245,25 @@ def build():
     for binary in binaries:
         relocate(binary)
     compile_launcher()
-    sign_app()
+    sign_app(identity)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Build Claude Copilot.app and its disk image.")
     parser.add_argument("--refresh", action="store_true",
                         help="update the code inside an existing build/macos/stage app instead of rebuilding it")
+    parser.add_argument("--signing-identity", default="-", help="Developer ID Application identity for a full build")
     args = parser.parse_args()
     if args.refresh:
+        if args.signing_identity != "-":
+            parser.error("Developer ID signing requires a full build.")
         if not CONTENTS.is_dir():
             parser.error(f"{APP} does not exist. Run a full build first.")
         refresh_app()
     else:
         fetch_runtime()
-        build()
-    package_dmg()
+        build(args.signing_identity)
+    package_dmg(args.signing_identity)
 
 
 if __name__ == "__main__":

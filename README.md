@@ -7,7 +7,9 @@ Claude Copilot 是一个 macOS 控制面板，通过本机网关把 Claude Code 
 - **正式版本**：在仓库的 Releases 页面下载 `Claude-Copilot-<版本>.dmg`（附带 `.sha256` 校验文件）。
 - **最新构建**：在 Actions 页面打开最近一次成功的 **Build macOS app** 运行，从 Artifacts 下载 `Claude-Copilot-macOS`。
 
-打开 DMG，把 **Claude Copilot** 拖到 Applications。应用使用本地临时签名（ad hoc），未经 Apple 公证，首次打开会被 macOS 拦截：在 Finder 中右键应用选择 **打开**，或到 **系统设置 → 隐私与安全性** 点击 **仍要打开**。
+打开 DMG，把 **Claude Copilot** 拖到“应用程序”，然后从“应用程序”启动。按下方发布流程构建的正式版本已使用 Developer ID 签名并通过 Apple 公证。
+
+`v1.0.16` 和 Actions 开发构建使用临时签名（ad hoc）。如果你确认下载来源可信且文件未被篡改，在首次打开被拦截后，可到 **系统设置 → 隐私与安全性** 点击 **仍要打开**。
 
 ## 使用
 
@@ -71,10 +73,13 @@ scripts/install_local.sh 1.0.16 1.0.15
 
 ## 发布
 
-1. 修改 `macos/build_app.py` 中的 `APP_VERSION` 与 `BUILD_VERSION` 并提交。
-2. 推送与版本一致的标签，例如 `git tag v1.0.16 && git push origin v1.0.16`。
+1. 在仓库的 **Settings → Secrets and variables → Actions** 配置发布凭据。
+   - `MACOS_CERTIFICATE_BASE64` 和 `MACOS_CERTIFICATE_PASSWORD` 分别保存含私钥的 **Developer ID Application** `.p12` 的 Base64 内容和导出密码。
+   - `APPLE_ID`、`APPLE_TEAM_ID` 和 `APPLE_APP_SPECIFIC_PASSWORD` 分别保存用于公证的 Apple 账户、与签名证书一致的团队 ID，以及该账户的 App 专用密码。
+2. 修改 `macos/build_app.py` 中的 `APP_VERSION` 与 `BUILD_VERSION` 并提交。
+3. 推送与版本一致的新标签，例如 `git tag v1.0.17 && git push origin v1.0.17`。
 
-GitHub Actions 会校验标签与 `APP_VERSION` 一致，构建 DMG 并创建 Release。
+GitHub Actions 会校验标签与 `APP_VERSION` 一致，为 App 和 DMG 签名，并将 Apple 公证票据附加到 DMG。验证票据通过后，才会计算 SHA-256 并发布 Release。
 
 ## 测试
 
