@@ -67,6 +67,7 @@ DANGER_INK = PALETTE["danger-text"]
 FONT = "Avenir Next"
 TEXT_SIZE = 11
 BUTTON_HEIGHT = 34
+SETTINGS_SIZE = 28
 SYNC_DESKTOP_LABEL = "Sync Effort and Reopen Claude Code"
 SETUP_DESKTOP_LABEL = "Set Up Claude Desktop"
 EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration…"
@@ -180,15 +181,30 @@ def rounded_panel(canvas, bounds, radius, fill, outline):
     return canvas.create_polygon(points, fill=fill, outline=outline, width=1)
 
 
+def retina_image(root, path):
+    """Load 2x artwork so that it stays sharp on Retina displays where Tk can.
+
+    Photo images are drawn at one pixel per point, so subsampled 2x artwork looks soft and jagged. Aqua's
+    nsimage type draws the full-resolution file through NSImage at the size of half its pixels.
+    """
+    try:
+        image = tk.Image("nsimage", master=root, cnf={"source": str(path), "as": "file"})
+    except tk.TclError:  # Tk without the Aqua nsimage image type
+        return tk.PhotoImage(master=root, file=str(path)).subsample(2, 2)
+    image.configure(width=image.width() // 2, height=image.height() // 2)
+    return image
+
+
 class WindowTheme:
     def __init__(self, root):
         self.root = root
-        icons = ("gateway-brand", "key", "eye", "eye-slash", "play", "play-disabled", "stop", "stop-disabled",
-                 "external", "external-disabled", "dropdown")
+        icons = ("key", "eye", "eye-slash", "play", "play-disabled", "stop", "stop-disabled",
+                 "external", "external-disabled", "dropdown", "settings", "settings-hover")
         self.images = {
             name: tk.PhotoImage(master=root, file=str(ASSETS / f"{name}.png")).subsample(2, 2)
             for name in icons
         }
+        self.images["gateway-brand"] = retina_image(root, ASSETS / "gateway-brand.png")
         self.images["background"] = tk.PhotoImage(master=root, file=str(ASSETS / "gateway-background.png"))
         self.backgrounds = []
         root.configure(background=BG)
@@ -204,6 +220,7 @@ class WindowTheme:
         self.button("Primary", PRIMARY_INK, primary, hover, backdrop=PANEL)
         self.button("Initialize", PRIMARY_INK, primary, hover)
         self.button("Secondary", MUTED, (FIELD, LINE), (PANEL, ACCENT))
+        self.button("CardSecondary", MUTED, (FIELD, LINE), (PANEL, ACCENT), backdrop=PANEL)
         self.button("Danger", DANGER_INK, DANGER, (blend_color(DANGER[0], PRIMARY, 0.15), DANGER[1]), backdrop=PANEL)
         self.button("Visibility", MUTED, (FIELD, FIELD), (PANEL, PANEL), radius=4, backdrop=FIELD, disabled=(FIELD, FIELD))
         self.style.layout("ExportLink.TButton", [("Button.focus", {
@@ -211,7 +228,9 @@ class WindowTheme:
         })])
         self.style.configure("ExportLink.TButton", background=BG, foreground=ACCENT, focuscolor=ACCENT,
                              padding=0, font=(FONT, 10, "underline"))
-        self.style.map("ExportLink.TButton", foreground=[("active", INK)])
+        # Keep clam's light button fill off the link; hovering only deepens the accent.
+        self.style.map("ExportLink.TButton", foreground=[("pressed", PRIMARY), ("active", PRIMARY)],
+                       background=[("pressed", BG), ("active", BG), ("disabled", BG)])
         self.combobox()
 
     def surface(self, name, radius, resting, states, backdrop):
@@ -341,6 +360,7 @@ class ControlPanel:
         self.surface = surface
         surface.create_image(0, -titlebar_height, image=images["background"], anchor="nw")
         surface.create_image(CONTENT_LEFT, 34, image=images["gateway-brand"], anchor="w")
+        self.create_settings_button(surface, images)
 
         initialize_width = 112
         initialize_left = CONTENT_LEFT + FORM_WIDTH - initialize_width
@@ -382,6 +402,37 @@ class ControlPanel:
         self.note("Initialize to validate and save your GitHub token on this Mac.")
         self.create_gateway_card()
 
+    def create_settings_button(self, surface, images):
+        """Put a gear in the top-right corner that opens the menu bar's Settings menu."""
+        right, middle, half = CONTENT_RIGHT, 34, SETTINGS_SIZE // 2
+        self.settings_bounds = (right - SETTINGS_SIZE, middle - half, right, middle + half)
+        self.settings_backdrop = rounded_panel(surface, self.settings_bounds, 7, PANEL, CARD_LINE)
+        surface.itemconfigure(self.settings_backdrop, state="hidden")
+        # The padded icon is the whole hit area; the backdrop is shown as "disabled" so it is never picked.
+        self.settings_icon = surface.create_image(right - half, middle, image=images["settings"])
+        surface.tag_bind(self.settings_icon, "<Enter>", lambda _event: self.hover_settings(True))
+        surface.tag_bind(self.settings_icon, "<Leave>", lambda _event: self.hover_settings(False))
+        surface.tag_bind(self.settings_icon, "<Button-1>", lambda _event: self.show_settings_menu())
+
+    def hover_settings(self, active):
+        self.surface.itemconfigure(self.settings_backdrop, state="disabled" if active else "hidden")
+        self.surface.itemconfigure(self.settings_icon,
+                                   image=self.theme.images["settings-hover" if active else "settings"])
+
+    def show_settings_menu(self):
+        surface, menu = self.surface, self.settings_menu
+        left, top, right, bottom = self.settings_bounds
+        origin_x, origin_y = surface.winfo_rootx(), surface.winfo_rooty()
+        self.hover_settings(True)
+        try:
+            # Right-align the menu with the gear so it opens over the window.
+            menu.tk_popup(origin_x + right - menu.winfo_reqwidth(), origin_y + bottom + 4)
+        finally:
+            menu.grab_release()
+        # Aqua tracks the menu until it closes; afterwards, match the hover to where the pointer ended up.
+        pointer_x, pointer_y = self.root.winfo_pointerxy()
+        self.hover_settings(left <= pointer_x - origin_x < right and top <= pointer_y - origin_y < bottom)
+
     def create_gateway_card(self):
         surface = self.surface
         left, right = CARD_LEFT + 16, CONTENT_RIGHT - 16
@@ -405,8 +456,8 @@ class ControlPanel:
         self.start_button = ttk.Button(surface, text="  Start", style="Primary.TButton", compound="left",
                                       command=self.toggle_gateway)
         self.start_button.place(x=left, y=260, width=right - left, height=BUTTON_HEIGHT)
-        self.open_button = ttk.Button(surface, text="  Reopen Claude Code", style="Primary.TButton", compound="left",
-                                     command=self.open_claude)
+        self.open_button = ttk.Button(surface, text="  Reopen Claude Code", style="CardSecondary.TButton",
+                                     compound="left", command=self.open_claude)
         self.open_button.place(x=left, y=302, width=right - left, height=BUTTON_HEIGHT)
 
     def canvas_label(self, x, y, text, size=TEXT_SIZE, color=INK):

@@ -153,7 +153,39 @@ def check_layout(root, panel):
     for button in (panel.start_button, panel.open_button):
         assert 30 <= button.winfo_height() <= 36, button.cget("text")
     assert "lock" not in panel.theme.images
+    brand = panel.theme.images["gateway-brand"]
+    # Aqua draws the 2x brand artwork through NSImage so it stays sharp on Retina displays.
+    assert root.tk.call("image", "type", brand) == "nsimage" and (brand.width(), brand.height()) == (276, 56)
+    assert panel.open_button.cget("style") == "CardSecondary.TButton"
+    assert panel.theme.style.lookup("CardSecondary.TButton", "foreground") == ui.MUTED
     assert not any(root.resizable()), root.resizable()
+
+
+def check_settings_button(root, panel):
+    surface = panel.surface
+    left, top, right, bottom = panel.settings_bounds
+    assert right == 716 and top >= 0 and tuple(surface.bbox(panel.settings_icon)) == panel.settings_bounds
+    middle_x, middle_y = (left + right) // 2, (top + bottom) // 2
+
+    def hovered():
+        return surface.itemcget(panel.settings_backdrop, "state") == "disabled"
+
+    surface.event_generate("<Motion>", x=middle_x, y=middle_y)
+    await_event(root, hovered)
+    assert surface.itemcget(panel.settings_icon, "image") == str(panel.theme.images["settings-hover"])
+    # Aqua's native popup tracks the mouse until dismissed, so capture the call instead.
+    with patch.object(ui.tk.Menu, "tk_popup", autospec=True) as popup, \
+            patch.object(root, "winfo_pointerxy", return_value=(-1, -1)):
+        surface.event_generate("<Button-1>", x=middle_x, y=middle_y)
+        await_event(root, lambda: popup.called)
+    menu, x, y = popup.call_args.args
+    assert menu is panel.settings_menu
+    assert x + menu.winfo_reqwidth() == surface.winfo_rootx() + right and y > surface.winfo_rooty() + bottom
+    assert not hovered()
+    assert surface.itemcget(panel.settings_icon, "image") == str(panel.theme.images["settings"])
+    surface.event_generate("<Motion>", x=middle_x, y=middle_y)
+    surface.event_generate("<Motion>", x=left - 40, y=middle_y)
+    await_event(root, lambda: not hovered())
 
 
 def check_gateway_card(panel, state, model="—", effort="—", endpoint="—"):
@@ -338,6 +370,11 @@ def check_exported_profile(profile):
 def check_setup_link(root, panel, desktop, open_process):
     assert isinstance(panel.desktop_link, ui.ttk.Button)
     assert panel.desktop_link.cget("text") == "Set Up Claude Desktop"
+    style = panel.desktop_link.cget("style")
+    for state in (("active", "hover"), ("pressed", "active")):
+        # Hovering keeps the window background; clam's light button fill must not show through.
+        assert panel.theme.style.lookup(style, "background", state) == ui.BG, state
+        assert panel.theme.style.lookup(style, "foreground", state) == ui.PRIMARY, state
     installed = []
 
     def install(profile, *, is_running, quit_desktop, reopen, gateway_ready):
@@ -489,6 +526,7 @@ def main():
                     patch.object(ui.gateway, "check_inference", side_effect=AssertionError("Test billed an inference")):
                 with window() as (root, panel):
                     check_layout(root, panel)
+                    check_settings_button(root, panel)
                     assert panel.token.get() == "" and bool(panel.token_entry.cget("show"))
                     assert panel.token_hint.winfo_ismapped()
                     assert panel.model.get() == "Auto" and panel.effort.get() == "Auto"
