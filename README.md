@@ -74,10 +74,10 @@ scripts/install_local.sh 1.1.0 1.0.17
 
 ## Release
 
-1. Update `APP_VERSION` and `BUILD_VERSION` in `macos/build_app.py` and commit.
-2. Push a new tag named exactly after the version, for example `git tag 1.1.0 && git push origin 1.1.0`.
+1. Update `APP_VERSION` (and increase `BUILD_VERSION`) in `macos/build_app.py`.
+2. Merge or push the change to `main`.
 
-GitHub Actions checks that the tag matches `APP_VERSION` and publishes a SHA-256 checksum file alongside the DMG. Without `MACOS_CERTIFICATE_BASE64`, the app is ad hoc signed and the release notes include the steps to allow the first launch.
+Every push to `main` builds and tests the app, but only a push whose `APP_VERSION` has no matching tag yet publishes a release. GitHub Actions then creates the tag named exactly after the version (for example `1.1.0`) at the built commit and publishes the DMG with a SHA-256 checksum file. Other commits, pull requests, and a `BUILD_VERSION` change alone do not release. To re-run a release that failed before the tag was created, start the workflow manually on `main`. Without `MACOS_CERTIFICATE_BASE64`, the app is ad hoc signed and the release notes include the steps to allow the first launch.
 
 For Developer ID signing and Apple notarization, add all of the following credentials under the repository's **Settings → Secrets and variables → Actions**. Once a certificate is configured, a signing or notarization failure stops the release.
 
