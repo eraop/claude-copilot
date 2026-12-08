@@ -28,9 +28,9 @@ cleanup() {
     trap - EXIT
     if (( swapped && !completed )); then
         if "$manager" stop "$destination" && "$manager" swap "$destination" "$staged"; then
-            printf '%s\n' '已恢复旧版。' >&2
+            printf '%s\n' 'Restored the previous version.' >&2
         else
-            printf '%s\n' '无法自动恢复旧版，已保留安装暂存和备份。' >&2
+            printf '%s\n' 'Could not restore the previous version automatically; kept the staged copy and the backup.' >&2
             stage_dir=''
         fi
     fi
@@ -47,7 +47,7 @@ trap cleanup EXIT
 
 test -f "$image"
 /bin/mkdir -p "$work"
-if [[ ! -x "$manager" ]]; then
+if [[ ! -x "$manager" || "$root/macos/manage_install.swift" -nt "$manager" ]]; then
     /usr/bin/swiftc -O -module-cache-path "$work/swift-cache" "$root/macos/manage_install.swift" -o "$manager"
 fi
 test -x "$manager"
@@ -75,7 +75,7 @@ backup="$backup_dir/Claude Copilot $old_version.app"
 /usr/bin/ditto "$destination" "$backup"
 test "$(plist "$backup" CFBundleIdentifier)" = "$bundle_id"
 test "$(plist "$backup" CFBundleShortVersionString)" = "$old_version"
-printf '已备份旧版 %s。\n' "$old_version"
+printf 'Backed up version %s.\n' "$old_version"
 
 "$manager" stop "$destination"
 test "$(plist "$destination" CFBundleShortVersionString)" = "$old_version"
@@ -85,4 +85,4 @@ test "$(plist "$destination" CFBundleShortVersionString)" = "$target_version"
 /usr/bin/codesign --verify --deep --strict "$destination"
 "$manager" open "$destination"
 completed=1
-printf '安装完成。新版本 %s，位置 %s\n' "$target_version" "$destination"
+printf 'Installed version %s at %s.\n' "$target_version" "$destination"

@@ -33,14 +33,14 @@ case "stop":
         _ = application.terminate()
     }
     guard waitFor(seconds: 10, { runningAtTarget().isEmpty }) else {
-        fail("Claude Copilot 未能正常退出，安装已停止。")
+        fail("Claude Copilot did not quit, so the installation was stopped.")
     }
 case "swap":
     guard arguments.count == 4 else { fail("Missing staged bundle path.") }
     let result = target.path.withCString { old in
         arguments[3].withCString { staged in renamex_np(old, staged, UInt32(RENAME_SWAP)) }
     }
-    guard result == 0 else { fail("无法原子替换 Claude Copilot。\(String(cString: strerror(errno)))") }
+    guard result == 0 else { fail("Could not atomically replace Claude Copilot. \(String(cString: strerror(errno)))") }
 case "open":
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
@@ -52,7 +52,7 @@ case "open":
         launchError = error
     }
     guard waitFor(seconds: 10, { launched != nil || launchError != nil }), let application = launched else {
-        fail("无法打开安装后的 Claude Copilot。\(launchError?.localizedDescription ?? "")")
+        fail("Could not open the installed Claude Copilot. \(launchError?.localizedDescription ?? "")")
     }
     let windowFound = waitFor(seconds: 10) {
         guard !application.isTerminated,
@@ -70,9 +70,9 @@ case "open":
     }
     guard windowFound else {
         _ = application.terminate()
-        fail("新版已启动，但未验证到 Claude Copilot 窗口。")
+        fail("The new version launched, but its Claude Copilot window did not appear.")
     }
-    print("已打开已安装的 Claude Copilot 窗口。")
+    print("Opened the installed Claude Copilot window.")
 default:
     fail("Unknown installation operation.")
 }
