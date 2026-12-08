@@ -68,11 +68,10 @@ FONT = "Avenir Next"
 TEXT_SIZE = 11
 BUTTON_HEIGHT = 34
 SETTINGS_SIZE = 28
-INITIALIZE_HINT_LABEL = "Initialize Your GitHub Token First"
 SETUP_DESKTOP_LABEL = "Set Up Claude Desktop"
-EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration…"
-RESET_LABEL = "Reset Claude Copilot…"
-DESKTOP_LINKS = {"setup": "Set Up Claude Desktop", "export": "Export Configuration…"}
+EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration"
+RESET_LABEL = "Reset Claude Copilot"
+DESKTOP_LINKS = {"setup": "Set Up Claude Desktop", "export": "Export Configuration"}
 
 
 def rgb(color):
@@ -290,7 +289,7 @@ class ControlPanel:
         self.token_error = False
         self.closing = False
         self.pending_reset = False
-        self.settings_hint = False
+        self.desktop_items_shown = True
         self.stop_deadline = None
         self.create_window()
         if apply_window_appearance is not None:
@@ -564,17 +563,19 @@ class ControlPanel:
 
     def sync_settings_menu(self, settled):
         menu = self.settings_menu
-        hint = not self.catalog
-        if hint != self.settings_hint:
-            # Say why the Claude Desktop options are unavailable instead of only dimming them.
-            if hint:
-                menu.insert_command(0, label=INITIALIZE_HINT_LABEL, state="disabled")
-                menu.insert_separator(1)
+        initialized = bool(self.catalog)
+        if initialized != self.desktop_items_shown:
+            # The Claude Desktop options need an initialized token, so only list them once there is one.
+            if initialized:
+                menu.insert_command(0, label=SETUP_DESKTOP_LABEL, command=self.setup_desktop)
+                menu.insert_command(1, label=EXPORT_DESKTOP_LABEL, command=self.export_desktop_profile)
+                menu.insert_separator(2)
             else:
-                menu.delete(0, 1)
-            self.settings_hint = hint
-        for label in (SETUP_DESKTOP_LABEL, EXPORT_DESKTOP_LABEL):
-            menu.entryconfigure(label, state="normal" if settled and not hint else "disabled")
+                menu.delete(0, 2)
+            self.desktop_items_shown = initialized
+        if initialized:
+            for label in (SETUP_DESKTOP_LABEL, EXPORT_DESKTOP_LABEL):
+                menu.entryconfigure(label, state="normal" if settled else "disabled")
         menu.entryconfigure(RESET_LABEL, state="normal" if settled else "disabled")
 
     def selected_model(self):

@@ -492,13 +492,13 @@ def menu_enabled(panel, label):
 
 def check_settings_menu(panel, initialized):
     labels = menu_labels(panel)
-    expected = [ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL, "-", ui.RESET_LABEL]
-    if not initialized:
-        expected = [ui.INITIALIZE_HINT_LABEL, "-", *expected]
-        assert not menu_enabled(panel, ui.INITIALIZE_HINT_LABEL)
+    expected = [ui.RESET_LABEL]
+    if initialized:
+        expected = [ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL, "-", *expected]
+        for label in (ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL):
+            assert menu_enabled(panel, label), label
     assert labels == expected, labels
-    for label in (ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL):
-        assert menu_enabled(panel, label) == initialized, label
+    assert not any(label.endswith(("…", "...")) for label in labels), labels
 
 
 def check_idle_desktop(root, panel, desktop, open_process, profile):
