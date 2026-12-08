@@ -86,11 +86,9 @@ def check_layout(root, panel):
     assert (width, height) == (756, 374), screen
     left = 40
     fields_right = 466
-    card = panel.surface.coords(panel.status_card)
-    assert tuple(round(edge) for edge in (min(card[::2]), min(card[1::2]),
-                                          max(card[::2]), max(card[1::2]))) == (488, 76, 716, 352)
-    polygon_x = panel.surface.coords(panel.token_border)[::2]
-    assert abs(min(polygon_x) - left) < 0.01, polygon_x
+    assert tuple(panel.surface.bbox(panel.status_card)) == (488, 76, 716, 352)
+    token_box = panel.surface.bbox(panel.token_border)
+    assert token_box[0] == left and token_box[2] + 10 == panel.initialize_button.winfo_x(), token_box
     assert panel.model_entry.winfo_x() == panel.effort_entry.winfo_x() == left
     assert panel.model_entry.winfo_width() == panel.effort_entry.winfo_width() == fields_right - left
     assert panel.initialize_button.winfo_x() + panel.initialize_button.winfo_width() == fields_right

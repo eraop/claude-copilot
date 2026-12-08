@@ -61,12 +61,18 @@ SUCCESS = PALETTE["success"]
 ERROR = PALETTE["error"]
 CARD_LINE = PALETTE["card-border"]
 OFF_INK = PALETTE["disabled-text"]
-OFF = (PALETTE["disabled-surface"], PALETTE["disabled-border"])
 DANGER = (PALETTE["danger-surface"], PALETTE["danger-border"])
 DANGER_INK = PALETTE["danger-text"]
 FONT = "Avenir Next"
 TEXT_SIZE = 11
 BUTTON_HEIGHT = 34
+# Buttons, inputs, pickers and the gateway card all share one corner radius and one border color.
+RADIUS = 8
+TOKEN_TOP = 98
+INITIALIZE_WIDTH = 112
+INITIALIZE_BOUNDS = (CONTENT_LEFT + FORM_WIDTH - INITIALIZE_WIDTH, TOKEN_TOP, INITIALIZE_WIDTH, BUTTON_HEIGHT)
+PICKER_BOUNDS = {"Model": (CONTENT_LEFT, 166, FORM_WIDTH, BUTTON_HEIGHT),
+                 "Effort": (CONTENT_LEFT, 234, FORM_WIDTH, BUTTON_HEIGHT)}
 SETTINGS_SIZE = 28
 SETUP_DESKTOP_LABEL = "Set Up Claude Desktop"
 EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration"
@@ -88,6 +94,7 @@ def blend_color(bottom, top, amount):
 
 SELECTION = blend_color(FIELD, PRIMARY, 0.30)
 DISABLED_LINE = blend_color(LINE, PANEL, 0.24)
+OFF = (PALETTE["disabled-surface"], DISABLED_LINE)
 
 
 def find_claude_desktop():
@@ -146,35 +153,41 @@ def write_private_profile(destination, profile):
 
 
 def rounded_pixels(root, fill, outline, radius, backdrop):
+    """Draw a nine-slice rounded box; backdrop is a color or a function giving the color behind pixel (x, y)."""
     size = radius * 2 + 3
     image = tk.PhotoImage(master=root, width=size, height=size)
     center = (size - 1) / 2
 
-    base, border, interior = map(rgb, (backdrop, outline, fill))
+    border, interior = map(rgb, (outline, fill))
+    behind = backdrop if callable(backdrop) else lambda _x, _y, color=rgb(backdrop): color
     offsets = [max(abs(pixel - center) - (size / 2 - radius), 0) for pixel in range(size)]
     rows = []
-    for dy in offsets:
+    for y, dy in enumerate(offsets):
         colors = []
-        for dx in offsets:
+        for x, dx in enumerate(offsets):
             distance = math.hypot(dx, dy) - radius
             outer = min(1, max(0, 0.5 - distance))
             inner = min(1, max(0, -0.5 - distance))
-            color = blend(blend(base, border, outer), interior, inner)
+            color = blend(blend(behind(x, y), border, outer), interior, inner)
             colors.append("#" + color.hex())
         rows.append("{" + " ".join(colors) + "}")
     image.put(" ".join(rows))
     return image
 
 
-def rounded_panel(canvas, bounds, radius, fill, outline):
-    x1, y1, x2, y2 = bounds
-    points = []
-    for x, y, start in ((x2 - radius, y1 + radius, -90), (x2 - radius, y2 - radius, 0),
-                        (x1 + radius, y2 - radius, 90), (x1 + radius, y1 + radius, 180)):
-        for angle in range(start, start + 91, 10):
-            radians = math.radians(angle)
-            points.extend((x + radius * math.cos(radians), y + radius * math.sin(radians)))
-    return canvas.create_polygon(points, fill=fill, outline=outline, width=1)
+def rounded_box(root, size, fill, outline, radius, backdrop):
+    """Draw a whole box the way ttk stretches rounded_pixels, so canvas boxes match the controls exactly."""
+    width, height = size
+    corners = rounded_pixels(root, fill, outline, radius, backdrop)
+    image = tk.PhotoImage(master=root, width=width, height=height)
+    image.put(outline, to=(0, 0, width, height))
+    image.put(fill, to=(1, 1, width - 1, height - 1))
+    edge, far = radius + 1, radius + 2
+    for source_x, x in ((0, 0), (far, width - edge)):
+        for source_y, y in ((0, 0), (far, height - edge)):
+            image.tk.call(image, "copy", corners, "-from", source_x, source_y, source_x + edge, source_y + edge,
+                          "-to", x, y)
+    return image
 
 
 def retina_image(root, path):
@@ -192,8 +205,9 @@ def retina_image(root, path):
 
 
 class WindowTheme:
-    def __init__(self, root):
+    def __init__(self, root, titlebar_height=0):
         self.root = root
+        self.titlebar_height = titlebar_height
         icons = ("key", "eye", "eye-slash", "play", "play-disabled", "stop", "stop-disabled",
                  "external", "external-disabled", "dropdown", "settings", "settings-hover")
         self.images = {
@@ -211,13 +225,16 @@ class WindowTheme:
         root.option_add("*TCombobox*Listbox.selectForeground", INK)
         self.style = ttk.Style(root)
         self.style.theme_use("clam")
-        primary = (PRIMARY, PRIMARY)
+        primary = (PRIMARY, LINE)
         hover = (blend_color(PRIMARY, ACCENT, 0.32), ACCENT)
+        # Controls over the window artwork take their corners from it; card controls sit on the card's fill.
+        initialize = self.backdrop(INITIALIZE_BOUNDS)
         self.button("Primary", PRIMARY_INK, primary, hover, backdrop=PANEL)
-        self.button("Initialize", PRIMARY_INK, primary, hover)
-        self.button("Secondary", MUTED, (FIELD, LINE), (PANEL, ACCENT))
+        self.button("Initialize", PRIMARY_INK, primary, hover, backdrop=initialize)
+        self.button("Secondary", MUTED, (FIELD, LINE), (PANEL, ACCENT), backdrop=initialize)
         self.button("CardSecondary", MUTED, (FIELD, LINE), (PANEL, ACCENT), backdrop=PANEL)
-        self.button("Danger", DANGER_INK, DANGER, (blend_color(DANGER[0], PRIMARY, 0.15), DANGER[1]), backdrop=PANEL)
+        self.button("Danger", DANGER_INK, (DANGER[0], LINE), (blend_color(DANGER[0], PRIMARY, 0.15), ACCENT),
+                    backdrop=PANEL)
         self.button("Visibility", MUTED, (FIELD, FIELD), (PANEL, PANEL), radius=4, backdrop=FIELD, disabled=(FIELD, FIELD))
         self.style.layout("ExportLink.TButton", [("Button.focus", {
             "sticky": "nsew", "children": [("Button.label", {"sticky": "w"})],
@@ -227,7 +244,29 @@ class WindowTheme:
         # Keep clam's light button fill off the link; hovering only deepens the accent.
         self.style.map("ExportLink.TButton", foreground=[("pressed", PRIMARY), ("active", PRIMARY)],
                        background=[("pressed", BG), ("active", BG), ("disabled", BG)])
-        self.combobox()
+        self.style.element_create("Copilot.Combobox.downarrow", "image", self.images["dropdown"],
+                                  width=25, sticky="")
+        for name, bounds in PICKER_BOUNDS.items():
+            self.combobox(name, self.backdrop(bounds))
+
+    def backdrop(self, bounds, radius=RADIUS):
+        """Return the colors of the window artwork behind the corners of a box placed at bounds."""
+        image, size = self.images["background"], radius * 2 + 3
+        left, top, width, height = bounds
+
+        def color(x, y):
+            x = left + x if x <= radius + 1 else left + width - size + x
+            y = top + y if y <= radius + 1 else top + height - size + y
+            x = min(max(x, 0), image.width() - 1)
+            y = min(max(y + self.titlebar_height, 0), image.height() - 1)
+            return bytes(image.get(x, y)[:3])
+        return color
+
+    def box(self, bounds, fill, outline):
+        """Return a canvas image of a box with the controls' radius and border over the window artwork."""
+        image = rounded_box(self.root, bounds[2:], fill, outline, RADIUS, self.backdrop(bounds))
+        self.backgrounds.append(image)
+        return image
 
     def surface(self, name, radius, resting, states, backdrop):
         default = rounded_pixels(self.root, *resting, radius, backdrop)
@@ -235,7 +274,7 @@ class WindowTheme:
         self.backgrounds.extend((default, *(image for _, image in images)))
         self.style.element_create(name, "image", default, *images, border=radius + 1, sticky="nsew")
 
-    def button(self, name, foreground, resting, hover, *, radius=7, backdrop=BG, disabled=OFF):
+    def button(self, name, foreground, resting, hover, *, radius=RADIUS, backdrop=BG, disabled=OFF):
         border = name + ".Button.surface"
         states = [("disabled", disabled), ("pressed", hover), ("active", hover),
                   ("focus", (resting[0], ACCENT))]
@@ -251,12 +290,12 @@ class WindowTheme:
                              font=(FONT, 11, "normal"))
         self.style.map(style, foreground=[("disabled", OFF_INK)])
 
-    def combobox(self):
-        self.surface("Copilot.Combobox.field", 6, (FIELD, LINE),
-                     [("disabled", (FIELD, DISABLED_LINE)), ("focus", (FIELD, ACCENT))], BG)
-        self.style.element_create("Copilot.Combobox.downarrow", "image", self.images["dropdown"],
-                                  width=25, sticky="")
-        self.style.layout("Copilot.TCombobox", [("Copilot.Combobox.field", {
+    def combobox(self, name, backdrop):
+        field = name + ".Combobox.field"
+        self.surface(field, RADIUS, (FIELD, LINE),
+                     [("disabled", (FIELD, DISABLED_LINE)), ("focus", (FIELD, ACCENT))], backdrop)
+        style = name + ".TCombobox"
+        self.style.layout(style, [(field, {
             "sticky": "nsew", "children": [
                 ("Copilot.Combobox.downarrow", {"side": "right", "sticky": ""}),
                 ("Combobox.padding", {
@@ -264,9 +303,9 @@ class WindowTheme:
                 }),
             ],
         })])
-        self.style.configure("Copilot.TCombobox", foreground=INK, fieldbackground=FIELD,
+        self.style.configure(style, foreground=INK, fieldbackground=FIELD,
                              selectforeground=INK, selectbackground=FIELD, padding=(13, 0, 0, 0))
-        self.style.map("Copilot.TCombobox", foreground=[("disabled", DIM)],
+        self.style.map(style, foreground=[("disabled", DIM)],
                        fieldbackground=[("readonly", FIELD), ("disabled", FIELD)])
 
 
@@ -333,7 +372,7 @@ class ControlPanel:
         y = max((root.winfo_screenheight() - height) // 2, 0)
         root.geometry(f"{WINDOW_WIDTH}x{height}+{x}+{y}")
         titlebar_height = height - WINDOW_HEIGHT
-        self.theme = WindowTheme(root)
+        self.theme = WindowTheme(root, titlebar_height)
         images = self.theme.images
 
         menu = tk.Menu(root)
@@ -358,30 +397,27 @@ class ControlPanel:
         surface.create_image(CONTENT_LEFT, 34, image=images["gateway-brand"], anchor="w")
         self.create_settings_button(surface, images)
 
-        initialize_width = 112
-        initialize_left = CONTENT_LEFT + FORM_WIDTH - initialize_width
-        token_top = 98
+        initialize_left = INITIALIZE_BOUNDS[0]
         self.canvas_label(CONTENT_LEFT, 84, "GitHub Token", 10, MUTED)
-        self.create_token_field(surface, images, initialize_left - 10, token_top)
+        self.create_token_field(surface, images, initialize_left - 10, TOKEN_TOP)
 
         self.initialize_button = ttk.Button(surface, text="Initialize", style="Initialize.TButton",
                                            command=self.initialize)
-        self.initialize_button.place(x=initialize_left, y=token_top, width=initialize_width, height=BUTTON_HEIGHT)
+        self.initialize_button.place(**dict(zip(("x", "y", "width", "height"), INITIALIZE_BOUNDS)))
 
         self.canvas_label(CONTENT_LEFT, 152, "Default Model", 10, MUTED)
         self.canvas_label(CONTENT_LEFT, 220, "Reasoning Effort", 10, MUTED)
         self.model_entry = ttk.Combobox(surface, textvariable=self.model, values=(AUTO_MODEL,),
-                                        font=(FONT, TEXT_SIZE), state="readonly", style="Copilot.TCombobox")
-        self.model_entry.place(x=CONTENT_LEFT, y=166, width=FORM_WIDTH, height=BUTTON_HEIGHT)
+                                        font=(FONT, TEXT_SIZE), state="readonly", style="Model.TCombobox")
         self.model_entry.bind("<<ComboboxSelected>>", self.sync_effort_options)
         self.model_hint = tk.Label(surface, text="Initialize to load models", bg=FIELD, fg=DIM,
                                    font=(FONT, 9), bd=0, padx=0, pady=0)
         self.effort_entry = ttk.Combobox(surface, textvariable=self.effort,
                                          values=(AUTO_EFFORT,),
-                                         font=(FONT, TEXT_SIZE), state="readonly", style="Copilot.TCombobox")
-        self.effort_entry.place(x=CONTENT_LEFT, y=234, width=FORM_WIDTH, height=BUTTON_HEIGHT)
+                                         font=(FONT, TEXT_SIZE), state="readonly", style="Effort.TCombobox")
         self.effort_entry.bind("<<ComboboxSelected>>", lambda _event: self.sync_gateway_card())
-        for picker in (self.model_entry, self.effort_entry):
+        for picker, name in ((self.model_entry, "Model"), (self.effort_entry, "Effort")):
+            picker.place(**dict(zip(("x", "y", "width", "height"), PICKER_BOUNDS[name])))
             picker.bind("<Left>", lambda event: self.cycle_picker(event.widget, -1))
             picker.bind("<Right>", lambda event: self.cycle_picker(event.widget, 1))
 
@@ -402,8 +438,9 @@ class ControlPanel:
         """Put a gear in the top-right corner that opens the menu bar's Settings menu."""
         right, middle, half = CONTENT_RIGHT, 34, SETTINGS_SIZE // 2
         self.settings_bounds = (right - SETTINGS_SIZE, middle - half, right, middle + half)
-        self.settings_backdrop = rounded_panel(surface, self.settings_bounds, 7, PANEL, CARD_LINE)
-        surface.itemconfigure(self.settings_backdrop, state="hidden")
+        backdrop = self.theme.box((right - SETTINGS_SIZE, middle - half, SETTINGS_SIZE, SETTINGS_SIZE), PANEL, LINE)
+        self.settings_backdrop = surface.create_image(right - SETTINGS_SIZE, middle - half, image=backdrop,
+                                                      anchor="nw", state="hidden")
         # The padded icon is the whole hit area; the backdrop is shown as "disabled" so it is never picked.
         self.settings_icon = surface.create_image(right - half, middle, image=images["settings"])
         surface.tag_bind(self.settings_icon, "<Enter>", lambda _event: self.hover_settings(True))
@@ -432,8 +469,8 @@ class ControlPanel:
     def create_gateway_card(self):
         surface = self.surface
         left, right = CARD_LEFT + 16, CONTENT_RIGHT - 16
-        self.status_card = rounded_panel(surface, (CARD_LEFT, CARD_TOP, CONTENT_RIGHT, CARD_BOTTOM),
-                                         12, PANEL, CARD_LINE)
+        card = self.theme.box((CARD_LEFT, CARD_TOP, CONTENT_RIGHT - CARD_LEFT, CARD_BOTTOM - CARD_TOP), PANEL, LINE)
+        self.status_card = surface.create_image(CARD_LEFT, CARD_TOP, image=card, anchor="nw")
         self.canvas_label(left, 100, "GATEWAY", 9, DIM)
         self.status_halo = surface.create_oval(left - 3, 117, left + 11, 131,
                                                fill=blend_color(PANEL, SUCCESS, 0.18), outline="", state="hidden")
@@ -468,7 +505,10 @@ class ControlPanel:
         return "break"
 
     def create_token_field(self, surface, images, right, top):
-        self.token_border = rounded_panel(surface, (CONTENT_LEFT, top, right, top + BUTTON_HEIGHT), 7, FIELD, LINE)
+        bounds = (CONTENT_LEFT, top, right - CONTENT_LEFT, BUTTON_HEIGHT)
+        self.token_borders = {outline: self.theme.box(bounds, FIELD, outline)
+                              for outline in (LINE, ACCENT, ERROR, DISABLED_LINE)}
+        self.token_border = surface.create_image(CONTENT_LEFT, top, image=self.token_borders[LINE], anchor="nw")
         surface.create_image(CONTENT_LEFT + 19, top + 17, image=images["key"])
         separator = CONTENT_LEFT + 38
         surface.create_line(separator, top + 9, separator, top + 25, fill=LINE)
@@ -493,8 +533,9 @@ class ControlPanel:
 
     def sync_token_field(self, *_):
         focused = self.root.focus_get() is self.token_entry
-        outline = ERROR if self.token_error else ACCENT if focused else LINE
-        self.surface.itemconfigure(self.token_border, outline=outline)
+        disabled = self.token_entry.cget("state") == "disabled"
+        outline = ERROR if self.token_error else DISABLED_LINE if disabled else ACCENT if focused else LINE
+        self.surface.itemconfigure(self.token_border, image=self.token_borders[outline])
         if not focused and not self.token.get():
             self.token_hint.place(**self.token_text_bounds)
         else:
@@ -539,6 +580,7 @@ class ControlPanel:
         stop_mode = self.state != "idle"
         stoppable = available and self.state in ("starting", "running")
         self.token_entry.configure(state="normal" if editing else "disabled")
+        self.sync_token_field()
         for option in (self.model_entry, self.effort_entry):
             option.configure(state="readonly" if can_start else "disabled")
         if not self.catalog:
