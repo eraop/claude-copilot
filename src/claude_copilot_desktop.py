@@ -178,11 +178,16 @@ def _replace_profile(directory, name, raw, data, verify):
 
 
 def sync_desktop_effort(
-    effort, *, is_running, quit_desktop, reopen, gateway_ready, home=None, open_code=True, restart=False,
+    effort, *, is_running, quit_desktop, reopen, gateway_ready, home=None, open_code=True, restart=False, key=None,
 ):
-    """Apply the effort and optionally open Code or force a fresh Claude launch."""
+    """Apply the effort, and the gateway key when given, then optionally open Code or force a fresh launch.
+
+    The key follows the GitHub token, so passing it keeps the profile working after the token changes.
+    """
     if effort not in ("", *EFFORT_LEVELS):
         raise DesktopSyncError("Choose a valid reasoning effort level.")
+    if key is not None and (not isinstance(key, str) or not key):
+        raise DesktopSyncError("The gateway key is invalid.")
     home = Path.home() if home is None else Path(home)
 
     def require_gateway():
@@ -198,6 +203,8 @@ def sync_desktop_effort(
             else:
                 updated.pop("defaultModelEffort", None)
             updated["alwaysStartWithDefaultModel"] = True
+            if key is not None:
+                updated["inferenceGatewayApiKey"] = key
             changed = (
                 updated != original.profile.data
                 or original.profile.data.get("alwaysStartWithDefaultModel") is not True
@@ -293,13 +300,18 @@ def _gateway_entry(library, metadata):
     return found[0] if found else (None, None)
 
 
-def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gateway_ready, home=None):
-    """Add or update the gateway profile in Claude Desktop's local library, apply it, and open Claude."""
+def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gateway_ready=None, home=None):
+    """Add or update the gateway profile in Claude Desktop's local library and apply it.
+
+    With a running gateway (gateway_ready given), Claude is opened afterwards. Without one, the profile is
+    only written, and Claude is reopened only if setup had to quit it.
+    """
     home = Path.home() if home is None else Path(home)
+    launch = gateway_ready is not None
 
     def require_gateway():
-        if not gateway_ready():
-            raise DesktopSyncError("Start the Claude Copilot gateway before setting up Claude Desktop.")
+        if launch and not gateway_ready():
+            raise DesktopSyncError("The Claude Copilot gateway stopped. Start it and try again.")
 
     try:
         require_gateway()
@@ -346,7 +358,7 @@ def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gatewa
 
             was_running = is_running()
             if unchanged:
-                if not was_running:
+                if launch and not was_running:
                     reopen()
                 return False
 
@@ -377,7 +389,8 @@ def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gatewa
                 if was_running:
                     reopen()
                 raise
-            reopen()
+            if launch or was_running:
+                reopen()
             return True
     except (OSError, SubprocessError) as error:
         raise DesktopSyncError("Could not set up Claude Desktop with the gateway configuration.") from error

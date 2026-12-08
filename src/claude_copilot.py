@@ -324,9 +324,7 @@ class Gateway(ThreadingHTTPServer):
         self.model_routes = {model: model for model in models}
         self.family_defaults = {}
         if desktop:
-            # Keep the desktop profile valid across restarts without exposing the upstream PAT.
-            digest = hmac.digest(token.encode("ascii"), b"claude-copilot/desktop-gateway/v1", "sha256")
-            self.key = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+            self.key = desktop_key(token)
             self.model_routes = {}
             for model in models:
                 alias = model.replace(".", "-")
@@ -576,6 +574,12 @@ def check_inference(token, interaction_id, model):
             raise GatewayError("Could not read the Copilot test response.") from error
         if result.get("type") != "message" or not isinstance(result.get("content"), list):
             raise GatewayError("Copilot did not return a valid Anthropic Messages response.")
+
+
+def desktop_key(token):
+    """Derive the Claude Desktop gateway key, which stays valid across restarts without exposing the PAT."""
+    digest = hmac.digest(token.encode("ascii"), b"claude-copilot/desktop-gateway/v1", "sha256")
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
 def gateway_environment(base_url, key, model):

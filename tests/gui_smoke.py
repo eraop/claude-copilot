@@ -25,7 +25,7 @@ AUTH_FAILURE = (
 DEFAULT_MODEL = "claude-sonnet-4.6"
 MANUAL_MODEL = "claude-sonnet-4.5"
 ENDPOINT = f"127.0.0.1:{ui.gateway.DESKTOP_PORT}"
-LOCAL_KEY = "A" * 43
+LOCAL_KEY = ui.gateway.desktop_key(PAT)
 SYNC_ERROR = "No eligible active profile was found."
 
 
@@ -255,8 +255,8 @@ def start_and_check_desktop_sync(root, panel, desktop, open_process, outcome):
     release = threading.Event()
     workers = []
 
-    def sync(effort, *, is_running, quit_desktop, reopen, gateway_ready, open_code, restart=False):
-        assert effort == "high" and not open_code and restart and gateway_ready()
+    def sync(effort, *, is_running, quit_desktop, reopen, gateway_ready, open_code, restart=False, key=None):
+        assert effort == "high" and not open_code and restart and gateway_ready() and key == LOCAL_KEY
         workers.append(panel.process)
         entered.set()
         assert release.wait(4)
@@ -327,8 +327,8 @@ def start_and_check_desktop_sync(root, panel, desktop, open_process, outcome):
 
 
 def check_manual_sync(root, panel, desktop, open_process):
-    def sync(effort, *, is_running, quit_desktop, reopen, gateway_ready, open_code, restart=False):
-        assert effort == "high" and open_code and not restart and gateway_ready()
+    def sync(effort, *, is_running, quit_desktop, reopen, gateway_ready, open_code, restart=False, key=None):
+        assert effort == "high" and open_code and not restart and gateway_ready() and key == LOCAL_KEY
         reopen()
         return False
 
@@ -338,7 +338,7 @@ def check_manual_sync(root, panel, desktop, open_process):
             patch.object(ui, "sync_desktop_effort", side_effect=sync) as perform_sync, \
             patch.object(ui.messagebox, "askyesno", return_value=False) as prompt:
         panel.sync_buttons()
-        panel.settings_menu.invoke(ui.SYNC_DESKTOP_LABEL)
+        panel.open_button.invoke()
         await_event(root, lambda: perform_sync.called and not panel.syncing_desktop)
         perform_sync.assert_called_once()
         prompt.assert_not_called()
@@ -439,6 +439,7 @@ def check_worker_buttons(root, panel, home):
             patch.object(ui.subprocess, "run") as open_process, \
             patch.object(ui, "find_claude_desktop", return_value=desktop), \
             patch.object(ui.filedialog, "asksaveasfilename", return_value=str(profile)) as save_dialog:
+        check_idle_desktop(root, panel, desktop, open_process, profile)
         action = panel.start_button
         bounds = (action.winfo_x(), action.winfo_y(), action.winfo_width(), action.winfo_height())
         worker = start_and_check_desktop_sync(root, panel, desktop, open_process, "changed")
@@ -460,7 +461,7 @@ def check_worker_buttons(root, panel, home):
         panel.settings_menu.invoke(ui.EXPORT_DESKTOP_LABEL)
         menu_dialog_args = save_dialog.call_args
         check_exported_profile(profile)
-        assert "defaultModelEffort" not in ui.desktop_profile(worker.session / "settings.json")
+        assert "defaultModelEffort" not in ui.desktop_profile(LOCAL_KEY)
         panel.open_button.invoke()
         assert open_process.call_args.args[0] == ["/usr/bin/open", "-a", str(desktop), "claude://code/new"]
         check_manual_sync(root, panel, desktop, open_process)
@@ -474,12 +475,95 @@ def check_worker_buttons(root, panel, home):
                         patch.object(ui, "quit_claude_desktop"), \
                         patch.object(ui, "sync_desktop_effort", side_effect=ui.DesktopProfileRequired(SYNC_ERROR)):
                     panel.sync_buttons()
-                    panel.settings_menu.invoke(ui.SYNC_DESKTOP_LABEL)
+                    panel.open_button.invoke()
                     await_event(root, panel.desktop_link.winfo_ismapped)
             stop_fixture_gateway(root, panel, worker)
 
 
+def menu_labels(panel):
+    menu = panel.settings_menu
+    return [menu.entrycget(index, "label") if menu.type(index) != "separator" else "-"
+            for index in range(menu.index("end") + 1)]
+
+
+def menu_enabled(panel, label):
+    return panel.settings_menu.entrycget(label, "state") == "normal"
+
+
+def check_settings_menu(panel, initialized):
+    labels = menu_labels(panel)
+    expected = [ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL, "-", ui.RESET_LABEL]
+    if not initialized:
+        expected = [ui.INITIALIZE_HINT_LABEL, "-", *expected]
+        assert not menu_enabled(panel, ui.INITIALIZE_HINT_LABEL)
+    assert labels == expected, labels
+    for label in (ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL):
+        assert menu_enabled(panel, label) == initialized, label
+
+
+def check_idle_desktop(root, panel, desktop, open_process, profile):
+    """Set Up and Export only need an initialized token, not a running gateway."""
+    assert panel.state == "idle" and panel.process is None
+    check_settings_menu(panel, initialized=True)
+    profile.unlink(missing_ok=True)
+    panel.settings_menu.invoke(ui.EXPORT_DESKTOP_LABEL)
+    check_exported_profile(profile)
+    installed = []
+
+    def install(settings, *, is_running, quit_desktop, reopen, gateway_ready):
+        assert gateway_ready is None and is_running()
+        assert settings == ui.desktop_profile(LOCAL_KEY, "high")
+        installed.append(settings)
+        quit_desktop()
+        reopen()
+
+    open_process.reset_mock()
+    with patch.object(ui, "claude_desktop_running", return_value=True), \
+            patch.object(ui, "quit_claude_desktop") as quit_desktop, \
+            patch.object(ui, "install_desktop_profile", side_effect=install), \
+            patch.object(ui.messagebox, "askyesno", return_value=True) as prompt:
+        panel.settings_menu.invoke(ui.SETUP_DESKTOP_LABEL)
+        await_event(root, lambda: installed and not panel.syncing_desktop)
+    prompt.assert_called_once()
+    assert "Click Start" in prompt.call_args.kwargs["detail"]
+    quit_desktop.assert_called_once_with(str(desktop))
+    assert open_process.call_args.args[0] == ["/usr/bin/open", "-g", "-a", str(desktop)]
+    feedback = panel.surface.itemcget(panel.feedback, "text")
+    assert feedback == "Claude Desktop now uses the gateway. Click Start to use it in Claude Code.", feedback
+    assert panel.state == "idle" and panel.process is None
+
+
+def check_reset(root, panel, store, models):
+    panel.initialize_button.invoke()
+    await_event(root, lambda: panel.start_button.instate(("!disabled",)))
+    with patch.object(ui.subprocess, "Popen", side_effect=FixtureWorker), \
+            patch.object(ui, "find_claude_desktop", return_value=None):
+        panel.start_button.invoke()
+        await_event(root, lambda: panel.state == "running")
+        worker = panel.process
+        assert menu_enabled(panel, ui.RESET_LABEL)
+        with patch.object(ui.messagebox, "askokcancel", return_value=False) as prompt:
+            panel.settings_menu.invoke(ui.RESET_LABEL)
+        assert "gateway will stop" in prompt.call_args.kwargs["detail"]
+        assert panel.state == "running" and store.exists() and panel.catalog
+        with patch.object(ui.messagebox, "askokcancel", return_value=True):
+            panel.settings_menu.invoke(ui.RESET_LABEL)
+        await_event(root, lambda: panel.process is None)
+    assert not worker.session.exists() and not store.exists()
+    assert panel.state == "idle" and panel.token.get() == "" and not panel.catalog
+    assert panel.model.get() == "Auto" and panel.effort.get() == "Auto"
+    assert panel.surface.itemcget(panel.feedback, "text") == "Reset. Enter a GitHub token and click Initialize."
+    check_uninitialized(root, panel)
+    assert menu_enabled(panel, ui.RESET_LABEL)
+    panel.token.set(PAT)
+    with patch.object(ui.messagebox, "askokcancel", return_value=True) as prompt:
+        panel.settings_menu.invoke(ui.RESET_LABEL)
+    assert "gateway" not in prompt.call_args.kwargs["detail"]
+    assert panel.token.get() == "" and not store.exists()
+
+
 def check_uninitialized(root, panel):
+    check_settings_menu(panel, initialized=False)
     check_start_color(root, panel, enabled=False)
     assert not panel.desktop_link.winfo_ismapped()
     assert panel.model_entry.instate(("disabled",)) and panel.effort_entry.instate(("disabled",))
@@ -560,6 +644,7 @@ def main():
                     assert panel.effort_entry.instate(("readonly", "!disabled"))
                     assert bool(panel.token_entry.cget("show"))
                     check_start_color(root, panel, enabled=True)
+                    check_settings_menu(panel, initialized=True)
                     check_gateway_card(panel, "Ready", DEFAULT_MODEL, "Auto")
                     select_from_combobox(root, panel.model_entry, MANUAL_MODEL)
                     panel.initialize_button.invoke()
@@ -589,7 +674,8 @@ def main():
                     check_uninitialized(root, panel)
                     assert bool(panel.token_entry.cget("show"))
                     assert models.call_count == 6
-        print("Layout, initialization and token gating, Start colors, cached worker startup, and restart prompts passed.")
+                    check_reset(root, panel, store, models)
+        print("Layout, initialization and token gating, Start colors, cached worker startup, restart prompts, Settings and Reset passed.")
     finally:
         faulthandler.cancel_dump_traceback_later()
 

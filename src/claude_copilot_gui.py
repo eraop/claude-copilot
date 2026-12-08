@@ -68,10 +68,10 @@ FONT = "Avenir Next"
 TEXT_SIZE = 11
 BUTTON_HEIGHT = 34
 SETTINGS_SIZE = 28
-SYNC_DESKTOP_LABEL = "Sync Effort and Reopen Claude Code"
+INITIALIZE_HINT_LABEL = "Initialize Your GitHub Token First"
 SETUP_DESKTOP_LABEL = "Set Up Claude Desktop"
 EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration…"
-CLEAR_TOKEN_LABEL = "Clear Saved Token…"
+RESET_LABEL = "Reset Claude Copilot…"
 DESKTOP_LINKS = {"setup": "Set Up Claude Desktop", "export": "Export Configuration…"}
 
 
@@ -116,16 +116,13 @@ def launch_claude_desktop(desktop, *, open_code=True):
         raise OSError(message) from error
 
 
-def desktop_profile(settings, effort=""):
-    env = gateway.read_object(settings.read_bytes())["env"]
-    url = env["ANTHROPIC_BASE_URL"]
-    key = env["ANTHROPIC_AUTH_TOKEN"]
-    if url != f"http://127.0.0.1:{gateway.DESKTOP_PORT}" or not gateway.SESSION_KEY.fullmatch(key):
-        raise ValueError("Invalid desktop gateway settings")
+def desktop_profile(key, effort=""):
+    if not gateway.SESSION_KEY.fullmatch(key):
+        raise ValueError("Invalid desktop gateway key")
     profile = {
         "inferenceProvider": "gateway",
         "inferenceCredentialKind": "static",
-        "inferenceGatewayBaseUrl": url,
+        "inferenceGatewayBaseUrl": f"http://{gateway.HOST}:{gateway.DESKTOP_PORT}",
         "inferenceGatewayAuthScheme": "bearer",
         "inferenceGatewayApiKey": key,
         "alwaysStartWithDefaultModel": True,
@@ -289,8 +286,11 @@ class ControlPanel:
         self.state = "idle"
         self.active_effort = ""
         self.active_endpoint = ""
+        self.active_key = ""
         self.token_error = False
         self.closing = False
+        self.pending_reset = False
+        self.settings_hint = False
         self.stop_deadline = None
         self.create_window()
         if apply_window_appearance is not None:
@@ -341,11 +341,8 @@ class ControlPanel:
         settings = tk.Menu(menu, tearoff=False)
         settings.add_command(label=SETUP_DESKTOP_LABEL, command=self.setup_desktop)
         settings.add_command(label=EXPORT_DESKTOP_LABEL, command=self.export_desktop_profile)
-        settings.add_command(label=CLEAR_TOKEN_LABEL, command=self.forget_token)
         settings.add_separator()
-        settings.add_command(label=SYNC_DESKTOP_LABEL, command=self.sync_desktop, accelerator="Command+Shift+O")
-        if sys.platform == "darwin":
-            root.bind("<Command-Shift-KeyPress-O>", lambda _event: self.sync_desktop())
+        settings.add_command(label=RESET_LABEL, command=self.reset)
         menu.add_cascade(label="Settings", menu=settings)
         root.configure(menu=menu)
         self.settings_menu = settings
@@ -562,12 +559,23 @@ class ControlPanel:
                                     image=images[icon if enabled else f"{icon}-disabled"])
         self.open_button.configure(state="normal" if running else "disabled",
                                    image=images["external" if running else "external-disabled"])
-        for label in (SETUP_DESKTOP_LABEL, EXPORT_DESKTOP_LABEL):
-            self.settings_menu.entryconfigure(label, state="normal" if running else "disabled")
-        self.settings_menu.entryconfigure(CLEAR_TOKEN_LABEL, state="normal" if editing else "disabled")
-        can_sync = running and claude_desktop_running is not None and quit_claude_desktop is not None
-        self.settings_menu.entryconfigure(SYNC_DESKTOP_LABEL, state="normal" if can_sync else "disabled")
+        self.sync_settings_menu(available and not self.initializing and self.state in ("idle", "running"))
         self.sync_gateway_card()
+
+    def sync_settings_menu(self, settled):
+        menu = self.settings_menu
+        hint = not self.catalog
+        if hint != self.settings_hint:
+            # Say why the Claude Desktop options are unavailable instead of only dimming them.
+            if hint:
+                menu.insert_command(0, label=INITIALIZE_HINT_LABEL, state="disabled")
+                menu.insert_separator(1)
+            else:
+                menu.delete(0, 1)
+            self.settings_hint = hint
+        for label in (SETUP_DESKTOP_LABEL, EXPORT_DESKTOP_LABEL):
+            menu.entryconfigure(label, state="normal" if settled and not hint else "disabled")
+        menu.entryconfigure(RESET_LABEL, state="normal" if settled else "disabled")
 
     def selected_model(self):
         return self.model.get() if self.catalog else ""
@@ -612,18 +620,36 @@ class ControlPanel:
         else:
             self.stop()
 
-    def forget_token(self):
-        if not messagebox.askokcancel("Clear Saved Token", "Enter your token again to initialize the gateway.",
-                                     parent=self.root):
+    def reset(self):
+        if self.syncing_desktop or self.closing or self.initializing or self.state not in ("idle", "running"):
+            return
+        running = self.state == "running"
+        detail = "This removes the GitHub token saved on this Mac and clears the model list."
+        if running:
+            detail += " The gateway will stop."
+        if not messagebox.askokcancel("Reset Claude Copilot", "Reset Claude Copilot?", detail=detail,
+                                      icon="warning", parent=self.root):
             return
         try:
             token_store.delete_token()
         except (OSError, ValueError):
-            self.note("Could not clear your saved token.", True)
+            self.note("Could not remove your saved token.", True)
             return
+        if running:
+            self.pending_reset = True
+            self.stop()
+        else:
+            self.finish_reset()
+
+    def finish_reset(self):
+        self.pending_reset = False
         self.token.set("")
+        self.token_error = False
+        self.clear_catalog()
         self.mask_token()
-        self.note("Saved token cleared.")
+        self.sync_token_field()
+        self.note("Reset. Enter a GitHub token and click Initialize.")
+        self.sync_buttons()
 
     def remember_token(self, message):
         token = self.token.get().strip()
@@ -708,8 +734,9 @@ class ControlPanel:
             self.note("Click Initialize before starting the gateway.", True)
             return
         self.mask_token()
+        token = self.token.get().strip()
         request = {
-            "token": self.token.get().strip(),
+            "token": token,
             "model": self.selected_model(),
             "effort": EFFORT_VALUES.get(self.effort.get(), ""),
             "desktop": True,
@@ -723,6 +750,7 @@ class ControlPanel:
             self.note("Could not prepare the gateway configuration. Try Initialize again.", True)
             return
         self.state = "starting"
+        self.active_key = gateway.desktop_key(token)
         self.note("Starting the local gateway…")
         try:
             self.session = tempfile.TemporaryDirectory(prefix="claude-copilot-ui-")
@@ -755,6 +783,12 @@ class ControlPanel:
         self.events.put(("worker", process, message))
 
     def open_claude(self):
+        if self.state != "running" or self.syncing_desktop or self.closing:
+            return
+        if claude_desktop_running is not None and quit_claude_desktop is not None:
+            # Reopening also brings Claude Desktop's default effort in line with the gateway.
+            self.sync_desktop()
+            return
         try:
             desktop = find_claude_desktop()
             if desktop is None:
@@ -802,7 +836,8 @@ class ControlPanel:
                 return
             self.note("Gateway running. Applying settings and restarting Claude Desktop…")
         threading.Thread(target=self.perform_desktop_sync,
-                         args=(desktop, self.process, self.active_effort, open_code), daemon=True).start()
+                         args=(desktop, self.process, self.active_effort, self.active_key, open_code),
+                         daemon=True).start()
 
     @staticmethod
     def quit_desktop(desktop):
@@ -811,7 +846,7 @@ class ControlPanel:
         except OSError as error:
             raise DesktopSyncError(str(error)) from error
 
-    def perform_desktop_sync(self, desktop, process, effort, open_code):
+    def perform_desktop_sync(self, desktop, process, effort, key, open_code):
         link = None
         try:
             changed = sync_desktop_effort(
@@ -820,6 +855,7 @@ class ControlPanel:
                 gateway_ready=lambda: self.process is process and process.poll() is None,
                 open_code=open_code,
                 restart=not open_code,
+                key=key,
             )
         except DesktopSyncError as error:
             message = str(error) if open_code else f"Gateway running. Effort sync failed. {error}"
@@ -835,8 +871,23 @@ class ControlPanel:
             failed = False
         self.events.put(("desktop-sync", message, (failed, link)))
 
+    def desktop_settings(self):
+        """Build the Claude Desktop profile from the initialized token; the gateway need not be running."""
+        if not self.catalog:
+            return None
+        if self.state == "running":
+            return desktop_profile(self.active_key, self.active_effort)
+        return desktop_profile(gateway.desktop_key(self.token.get().strip()), EFFORT_VALUES.get(self.effort.get(), ""))
+
     def setup_desktop(self):
-        if self.state != "running" or self.session is None or self.syncing_desktop or self.closing:
+        if self.syncing_desktop or self.closing or self.initializing or self.state not in ("idle", "running"):
+            return
+        try:
+            profile = self.desktop_settings()
+        except ValueError:
+            profile = None
+        if profile is None:
+            self.note("Click Initialize before setting up Claude Desktop.", True)
             return
         desktop = find_claude_desktop()
         if desktop is None:
@@ -845,39 +896,47 @@ class ControlPanel:
         if claude_desktop_running is None or quit_claude_desktop is None:
             self.note("Use the installed macOS app to set up Claude Desktop.", True, link="export")
             return
-        try:
-            profile = desktop_profile(Path(self.session.name) / "settings.json", self.active_effort)
-        except (KeyError, TypeError, ValueError, OSError):
-            self.note("Could not read the gateway configuration. Restart the gateway and try again.", True)
-            return
+        process = self.process if self.state == "running" else None
+        detail = ("Claude Desktop will reopen in Claude Code." if process is not None
+                  else "Claude Desktop will reopen. Click Start before using Claude Code.")
         if claude_desktop_running() and not messagebox.askyesno(
             SETUP_DESKTOP_LABEL,
             "Restart Claude Desktop now to apply the Claude Copilot gateway configuration?",
-            detail="Claude Desktop will reopen in Claude Code.", default="yes", parent=self.root,
+            detail=detail, default="yes", parent=self.root,
         ):
             self.note("Claude Desktop setup postponed.", link="setup")
             return
         self.syncing_desktop = True
         self.note("Setting up Claude Desktop…")
         self.sync_buttons()
-        threading.Thread(target=self.perform_desktop_setup, args=(desktop, self.process, profile),
+        threading.Thread(target=self.perform_desktop_setup, args=(desktop, process, profile),
                          daemon=True).start()
 
     def perform_desktop_setup(self, desktop, process, profile):
         link = None
+        running = process is not None
         try:
             install_desktop_profile(
                 profile, is_running=claude_desktop_running, quit_desktop=lambda: self.quit_desktop(desktop),
-                reopen=lambda: launch_claude_desktop(desktop),
-                gateway_ready=lambda: self.process is process and process.poll() is None,
+                reopen=lambda: launch_claude_desktop(desktop, open_code=running),
+                gateway_ready=(lambda: self.process is process and process.poll() is None) if running else None,
             )
-            message, failed = "Claude Desktop now uses the gateway. Opened Claude Code.", False
+            message = ("Claude Desktop now uses the gateway. Opened Claude Code." if running
+                       else "Claude Desktop now uses the gateway. Click Start to use it in Claude Code.")
+            failed = False
         except DesktopSyncError as error:
             message, failed = str(error), True
             link = "export" if isinstance(error, DesktopSetupRequired) else "setup"
         self.events.put(("desktop-sync", message, (failed, link)))
 
     def export_desktop_profile(self):
+        try:
+            profile = self.desktop_settings()
+        except ValueError:
+            profile = None
+        if profile is None:
+            self.note("Click Initialize before exporting the Claude Desktop configuration.", True)
+            return
         destination = filedialog.asksaveasfilename(
             parent=self.root, title="Export Claude Desktop Configuration",
             initialfile="Claude Copilot Gateway.json", defaultextension=".json",
@@ -886,14 +945,10 @@ class ControlPanel:
         if not destination:
             return
         try:
-            if self.session is None:
-                raise ValueError("Gateway is not running")
-            profile = desktop_profile(Path(self.session.name) / "settings.json", self.active_effort)
             write_private_profile(Path(destination), profile)
             self.note("Exported. In Claude Desktop, import and apply it in Configure Third-Party Inference.")
-        except (KeyError, TypeError, ValueError, OSError):
-            self.note("Could not export the configuration. Check the save location and gateway status.", True,
-                      link="export" if self.state == "running" and self.session is not None else None)
+        except (ValueError, OSError):
+            self.note("Could not export the configuration. Check the save location.", True, link="export")
 
     def stop(self):
         if self.process is None or self.state == "stopping" or self.syncing_desktop:
@@ -980,10 +1035,13 @@ class ControlPanel:
                 self.state = "idle"
                 self.active_effort = ""
                 self.active_endpoint = ""
+                self.active_key = ""
                 if previous == "stopping":
                     self.note("The local gateway has stopped.")
                 elif previous == "running":
                     self.note("The local gateway exited unexpectedly.", True)
+                if self.pending_reset:
+                    self.finish_reset()
                 self.sync_buttons()
             elif self.state == "stopping" and time.monotonic() >= self.stop_deadline:
                 self.process.kill()

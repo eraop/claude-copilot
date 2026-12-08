@@ -88,6 +88,22 @@ class DesktopSyncTest(unittest.TestCase):
         self.assertEqual(self.events, [])
         self.assertFalse(self.running)
 
+    def test_sync_replaces_stale_gateway_key_after_token_change(self):
+        self.write(self.file, dict(self.original, defaultModelEffort="low", alwaysStartWithDefaultModel=True))
+        self.assertTrue(self.sync("low", key="new-local-key"))
+        self.assertEqual(self.events, ["quit", "open"])
+        self.assertEqual(json.loads(self.file.read_bytes()), dict(
+            self.original, inferenceGatewayApiKey="new-local-key", defaultModelEffort="low",
+            alwaysStartWithDefaultModel=True,
+        ))
+        identity = self.file.stat().st_ino
+        self.assertFalse(self.sync("low", key="new-local-key"))
+        self.assertEqual(self.file.stat().st_ino, identity)
+        self.assertEqual(self.events, ["quit", "open", "open"])
+        with self.assertRaises(desktop.DesktopSyncError):
+            self.sync("low", key="")
+        self.assertEqual(json.loads(self.file.read_bytes())["inferenceGatewayApiKey"], "new-local-key")
+
     def test_automatic_sync_restarts_running_desktop_only_if_changed(self):
         self.assertTrue(self.sync("medium", open_code=False))
         self.assertEqual(json.loads(self.file.read_bytes())["defaultModelEffort"], "medium")
@@ -177,7 +193,7 @@ class DesktopSyncTest(unittest.TestCase):
         self.assertEqual(self.events, [])
 
 
-    def install(self, effort="high"):
+    def install(self, effort="high", gateway=True):
         profile = {
             "inferenceProvider": "gateway", "inferenceCredentialKind": "static",
             "inferenceGatewayBaseUrl": f"http://{desktop.HOST}:{desktop.DESKTOP_PORT}",
@@ -188,8 +204,19 @@ class DesktopSyncTest(unittest.TestCase):
             profile["defaultModelEffort"] = effort
         return desktop.install_desktop_profile(
             profile, home=self.home, is_running=lambda: self.running, quit_desktop=self.quit,
-            reopen=self.reopen, gateway_ready=lambda: self.ready,
+            reopen=self.reopen, gateway_ready=(lambda: self.ready) if gateway else None,
         )
+
+    def test_install_without_gateway_only_restarts_running_desktop(self):
+        self.ready = False
+        self.assertTrue(self.install(gateway=False))
+        self.assertEqual(self.events, ["quit", "open"])
+        self.assertEqual(json.loads(self.file.read_bytes())["inferenceGatewayApiKey"], "new-local-key")
+        self.running = False
+        self.assertFalse(self.install(gateway=False))
+        self.assertTrue(self.install("low", gateway=False))
+        self.assertEqual(self.events, ["quit", "open"])
+        self.assertEqual(json.loads(self.file.read_bytes())["defaultModelEffort"], "low")
 
     def test_install_updates_existing_gateway_profile_in_place(self):
         self.write(self.file, dict(self.original, defaultModelEffort="low", inference={"remote": True}))
@@ -245,7 +272,7 @@ class DesktopSyncTest(unittest.TestCase):
             self.install()
         self.write(self.mode, {"deploymentMode": "3p"})
         self.ready = False
-        with self.assertRaisesRegex(desktop.DesktopSyncError, "Start the Claude Copilot gateway"):
+        with self.assertRaisesRegex(desktop.DesktopSyncError, "gateway stopped"):
             self.install()
         self.assertEqual(self.events, [])
         self.assertEqual(self.file.read_bytes(), before)
