@@ -177,7 +177,7 @@ python3 -B macos/build_app.py --refresh
 To install it on this Mac (backs up and replaces `/Applications/Claude Copilot.app`; the arguments are the new version and the currently installed version):
 
 ```sh
-scripts/install_local.sh 1.1.5 1.1.4
+scripts/install_local.sh 1.1.6 1.1.5
 ```
 
 ## Release
