@@ -17,6 +17,12 @@ from claude_copilot import DESKTOP_PORT, EFFORT_LEVELS, HOST
 MANAGED_PREFERENCES = Path("/Library/Managed Preferences")
 MANAGED_PROFILE = "com.anthropic.claudefordesktop.plist"
 MAX_CONFIG_BYTES = 4 * 1024 * 1024
+# Claude Desktop keeps its third-party files under this folder in every mode. At launch it applies the local
+# library's active profile, and a profile that sets inferenceProvider starts it in third-party mode unless
+# MODE_FILE records that the person chose Claude.ai sign-in ("1p").
+THIRD_PARTY_FOLDER = "Claude-3p"
+MODE_FILE = "claude_desktop_config.json"
+MODE_KEY = "deploymentMode"
 _WRITE_LOCK = Lock()
 
 
@@ -75,6 +81,13 @@ def _read_json(directory, name):
     return _File(_identity(info), raw, data)
 
 
+def _read_mode(directory):
+    try:
+        return _read_json(directory, MODE_FILE)
+    except FileNotFoundError:
+        return None
+
+
 def _active_name(metadata):
     active = metadata.get("appliedId")
     entries = metadata.get("entries")
@@ -107,11 +120,11 @@ def _active_profile(home):
         try:
             _reject_managed()
             directory = _open_directory(stack, home)
-            for component in ("Library", "Application Support", "Claude-3p"):
+            for component in ("Library", "Application Support", THIRD_PARTY_FOLDER):
                 directory = _open_directory(stack, component, directory)
-            mode = _read_json(directory, "claude_desktop_config.json")
-            if mode.data.get("deploymentMode") != "3p":
-                raise DesktopProfileRequired("Claude Desktop is not using its third-party configuration.")
+            mode = _read_mode(directory)
+            if mode is not None and mode.data.get(MODE_KEY) == "1p":
+                raise DesktopProfileRequired("Claude Desktop is set to sign in with Claude.ai.")
 
             library = _open_directory(stack, "configLibrary", directory)
             metadata = _read_json(library, "_meta.json")
@@ -277,6 +290,33 @@ class DesktopSetupRequired(DesktopSyncError):
     pass
 
 
+class DesktopSignInChosen(DesktopSetupRequired):
+    """Claude Desktop records that the person chose Claude.ai sign-in, so setup needs their consent to switch."""
+
+
+def _open_third_party_folder(stack, home, *, create):
+    directory = _open_directory(stack, home)
+    for component in ("Library", "Application Support"):
+        directory = _open_directory(stack, component, directory)
+    if create:
+        try:
+            os.mkdir(THIRD_PARTY_FOLDER, 0o700, dir_fd=directory)
+        except FileExistsError:
+            pass
+    return _open_directory(stack, THIRD_PARTY_FOLDER, directory)
+
+
+def desktop_sign_in_chosen(home=None):
+    """Return whether Claude Desktop records a choice of Claude.ai sign-in over third-party inference."""
+    home = Path.home() if home is None else Path(home)
+    try:
+        with ExitStack() as stack:
+            mode = _read_mode(_open_third_party_folder(stack, home, create=False))
+    except (OSError, DesktopSyncError):
+        return False
+    return mode is not None and mode.data.get(MODE_KEY) == "1p"
+
+
 def _gateway_entry(library, metadata):
     """Return the id and file of the library's Claude Copilot profile, preferring the applied one."""
     entries = metadata.get("entries", [])
@@ -300,8 +340,14 @@ def _gateway_entry(library, metadata):
     return found[0] if found else (None, None)
 
 
-def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gateway_ready=None, home=None):
+def install_desktop_profile(
+    profile, *, is_running, quit_desktop, reopen, gateway_ready=None, home=None, switch_from_sign_in=False,
+):
     """Add or update the gateway profile in Claude Desktop's local library and apply it.
+
+    Claude Desktop starts in third-party mode once its library applies a gateway profile, so the library is
+    created when Claude Desktop has never used third-party inference. If the person chose Claude.ai sign-in,
+    setup switches the recorded choice only with switch_from_sign_in.
 
     With a running gateway (gateway_ready given), Claude is opened afterwards. Without one, the profile is
     only written, and Claude is reopened only if setup had to quit it.
@@ -317,18 +363,13 @@ def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gatewa
         require_gateway()
         with ExitStack() as stack:
             _reject_managed()
-            directory = _open_directory(stack, home)
-            for component in ("Library", "Application Support"):
-                directory = _open_directory(stack, component, directory)
-            try:
-                directory = _open_directory(stack, "Claude-3p", directory)
-                mode = _read_json(directory, "claude_desktop_config.json")
-            except FileNotFoundError:
-                mode = None
-            if mode is None or mode.data.get("deploymentMode") != "3p":
-                raise DesktopSetupRequired(
-                    "Claude Desktop is not using third-party inference yet. Choose it once in Claude Desktop, "
-                    "or export the configuration and import it there."
+            directory = _open_third_party_folder(stack, home, create=True)
+            mode = _read_mode(directory)
+            switch_mode = mode is not None and mode.data.get(MODE_KEY) == "1p"
+            if switch_mode and not switch_from_sign_in:
+                raise DesktopSignInChosen(
+                    "Claude Desktop is set to sign in with Claude.ai. Set it up again and allow switching "
+                    "to third-party inference, or export the configuration and import it there."
                 )
             try:
                 os.mkdir("configLibrary", 0o700, dir_fd=directory)
@@ -354,7 +395,8 @@ def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gatewa
                 updated.update(profile)
             meta["appliedId"] = identifier
             name = f"{identifier}.json"
-            unchanged = existing is not None and metadata is not None and (updated, meta) == (existing.data, metadata.data)
+            unchanged = (not switch_mode and existing is not None and metadata is not None
+                         and (updated, meta) == (existing.data, metadata.data))
 
             was_running = is_running()
             if unchanged:
@@ -366,9 +408,11 @@ def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gatewa
                 require_gateway()
                 if is_running():
                     raise DesktopSyncError("Claude Desktop is still running. Quit it before setting it up.")
-                for expected, file_name in ((metadata, "_meta.json"), (existing, name)):
+                for folder, expected, file_name in (
+                    (library, metadata, "_meta.json"), (library, existing, name), (directory, mode, MODE_FILE),
+                ):
                     try:
-                        current = _read_json(library, file_name)
+                        current = _read_json(folder, file_name)
                     except FileNotFoundError:
                         current = None
                     if (current and current.identity) != (expected and expected.identity):
@@ -389,6 +433,16 @@ def install_desktop_profile(profile, *, is_running, quit_desktop, reopen, gatewa
                 if was_running:
                     reopen()
                 raise
+            if switch_mode:
+                # Record third-party inference the way Claude Desktop does when the person picks it.
+                chosen = dict(mode.data, **{MODE_KEY: "3p"})
+                try:
+                    mode_raw = (json.dumps(chosen, ensure_ascii=True, indent=2) + "\n").encode()
+                    _replace_profile(directory, MODE_FILE, mode_raw, chosen, lambda: None)
+                except OSError:
+                    if was_running:
+                        reopen()
+                    raise
             if launch or was_running:
                 reopen()
             return True

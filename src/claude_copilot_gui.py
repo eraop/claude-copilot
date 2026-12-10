@@ -20,7 +20,7 @@ import uuid
 
 import claude_copilot as gateway
 from claude_copilot_desktop import (DesktopProfileRequired, DesktopSetupRequired, DesktopSyncError,
-                                    install_desktop_profile, sync_desktop_effort)
+                                    desktop_sign_in_chosen, install_desktop_profile, sync_desktop_effort)
 import claude_copilot_token as token_store
 
 try:
@@ -942,7 +942,18 @@ class ControlPanel:
         process = self.process if self.state == "running" else None
         detail = ("Claude Desktop will reopen in Claude Code." if process is not None
                   else "Claude Desktop will reopen. Click Start before using Claude Code.")
-        if claude_desktop_running() and not messagebox.askyesno(
+        switch_from_sign_in = desktop_sign_in_chosen()
+        if switch_from_sign_in:
+            if not messagebox.askyesno(
+                SETUP_DESKTOP_LABEL,
+                "Claude Desktop is set to sign in with Claude.ai. Switch it to third-party inference "
+                "through the Claude Copilot gateway?",
+                detail="You can switch back to Claude.ai sign-in in Claude Desktop later. " + detail,
+                default="no", parent=self.root,
+            ):
+                self.note("Claude Desktop setup postponed.", link="setup")
+                return
+        elif claude_desktop_running() and not messagebox.askyesno(
             SETUP_DESKTOP_LABEL,
             "Restart Claude Desktop now to apply the Claude Copilot gateway configuration?",
             detail=detail, default="yes", parent=self.root,
@@ -952,10 +963,10 @@ class ControlPanel:
         self.syncing_desktop = True
         self.note("Setting up Claude Desktop…")
         self.sync_buttons()
-        threading.Thread(target=self.perform_desktop_setup, args=(desktop, process, profile),
+        threading.Thread(target=self.perform_desktop_setup, args=(desktop, process, profile, switch_from_sign_in),
                          daemon=True).start()
 
-    def perform_desktop_setup(self, desktop, process, profile):
+    def perform_desktop_setup(self, desktop, process, profile, switch_from_sign_in=False):
         link = None
         running = process is not None
         try:
@@ -963,6 +974,7 @@ class ControlPanel:
                 profile, is_running=claude_desktop_running, quit_desktop=lambda: self.quit_desktop(desktop),
                 reopen=lambda: launch_claude_desktop(desktop, open_code=running),
                 gateway_ready=(lambda: self.process is process and process.poll() is None) if running else None,
+                switch_from_sign_in=switch_from_sign_in,
             )
             message = ("Claude Desktop now uses the gateway. Opened Claude Code." if running
                        else "Claude Desktop now uses the gateway. Click Start to use it in Claude Code.")

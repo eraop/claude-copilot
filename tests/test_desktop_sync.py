@@ -193,7 +193,7 @@ class DesktopSyncTest(unittest.TestCase):
         self.assertEqual(self.events, [])
 
 
-    def install(self, effort="high", gateway=True):
+    def install(self, effort="high", gateway=True, **options):
         profile = {
             "inferenceProvider": "gateway", "inferenceCredentialKind": "static",
             "inferenceGatewayBaseUrl": f"http://{desktop.HOST}:{desktop.DESKTOP_PORT}",
@@ -204,7 +204,7 @@ class DesktopSyncTest(unittest.TestCase):
             profile["defaultModelEffort"] = effort
         return desktop.install_desktop_profile(
             profile, home=self.home, is_running=lambda: self.running, quit_desktop=self.quit,
-            reopen=self.reopen, gateway_ready=(lambda: self.ready) if gateway else None,
+            reopen=self.reopen, gateway_ready=(lambda: self.ready) if gateway else None, **options,
         )
 
     def test_install_without_gateway_only_restarts_running_desktop(self):
@@ -262,15 +262,42 @@ class DesktopSyncTest(unittest.TestCase):
         self.assertTrue((self.library / f"{applied}.json").is_file())
         self.assertEqual(self.library.stat().st_mode & 0o777, 0o700)
 
-    def test_install_requires_third_party_mode_and_running_gateway(self):
+    def test_install_creates_third_party_folder_on_a_new_mac(self):
+        support = self.mode.parent
+        for path in sorted(support.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        support.rmdir()
+        self.running = False
+        self.assertFalse(desktop.desktop_sign_in_chosen(self.home))
+        self.assertTrue(self.install())
+        self.assertEqual(self.events, ["open"])
+        self.assertEqual(support.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(self.mode.exists())
+        applied = json.loads(self.metadata.read_bytes())["appliedId"]
+        self.assertEqual(json.loads((self.library / f"{applied}.json").read_bytes())["inferenceProvider"], "gateway")
+        # Claude Desktop has not recorded a mode yet, so reasoning effort sync must work right away.
+        self.assertTrue(self.sync("low"))
+
+    def test_install_switches_from_sign_in_only_with_consent(self):
         before = self.file.read_bytes()
-        self.write(self.mode, {"deploymentMode": "1p"})
-        with self.assertRaises(desktop.DesktopSetupRequired):
+        self.write(self.mode, {"deploymentMode": "1p", "preferences": {"keep": True}})
+        self.assertTrue(desktop.desktop_sign_in_chosen(self.home))
+        with self.assertRaises(desktop.DesktopSignInChosen):
             self.install()
-        self.mode.unlink()
-        with self.assertRaises(desktop.DesktopSetupRequired):
-            self.install()
-        self.write(self.mode, {"deploymentMode": "3p"})
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.file.read_bytes(), before)
+        with self.assertRaises(desktop.DesktopProfileRequired):
+            self.sync("high")
+
+        self.assertTrue(self.install(switch_from_sign_in=True))
+        self.assertEqual(self.events, ["quit", "open"])
+        self.assertEqual(json.loads(self.mode.read_bytes()), {"deploymentMode": "3p", "preferences": {"keep": True}})
+        self.assertFalse(desktop.desktop_sign_in_chosen(self.home))
+        self.assertEqual(json.loads(self.file.read_bytes())["inferenceGatewayApiKey"], "new-local-key")
+        self.assertFalse(self.install(switch_from_sign_in=True))
+
+    def test_install_requires_running_gateway(self):
+        before = self.file.read_bytes()
         self.ready = False
         with self.assertRaisesRegex(desktop.DesktopSyncError, "gateway stopped"):
             self.install()

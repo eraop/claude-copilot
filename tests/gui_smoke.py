@@ -375,7 +375,8 @@ def check_setup_link(root, panel, desktop, open_process):
         assert panel.theme.style.lookup(style, "foreground", state) == ui.PRIMARY, state
     installed = []
 
-    def install(profile, *, is_running, quit_desktop, reopen, gateway_ready):
+    def install(profile, *, is_running, quit_desktop, reopen, gateway_ready, switch_from_sign_in):
+        assert not switch_from_sign_in
         assert gateway_ready() and is_running()
         assert profile["inferenceGatewayApiKey"] == LOCAL_KEY and profile["defaultModelEffort"] == "high"
         installed.append(profile)
@@ -388,6 +389,7 @@ def check_setup_link(root, panel, desktop, open_process):
     with patch.object(ui, "claude_desktop_running", return_value=True), \
             patch.object(ui, "quit_claude_desktop") as quit_desktop, \
             patch.object(ui, "install_desktop_profile", side_effect=install), \
+            patch.object(ui, "desktop_sign_in_chosen", return_value=False), \
             patch.object(ui.messagebox, "askyesno", return_value=True) as prompt:
         panel.desktop_link.invoke()
         await_event(root, lambda: installed and not panel.syncing_desktop)
@@ -508,7 +510,8 @@ def check_idle_desktop(root, panel, desktop, open_process, profile):
     check_exported_profile(profile)
     installed = []
 
-    def install(settings, *, is_running, quit_desktop, reopen, gateway_ready):
+    def install(settings, *, is_running, quit_desktop, reopen, gateway_ready, switch_from_sign_in):
+        assert not switch_from_sign_in
         assert gateway_ready is None and is_running()
         assert settings == ui.desktop_profile(LOCAL_KEY, "high")
         installed.append(settings)
@@ -519,6 +522,7 @@ def check_idle_desktop(root, panel, desktop, open_process, profile):
     with patch.object(ui, "claude_desktop_running", return_value=True), \
             patch.object(ui, "quit_claude_desktop") as quit_desktop, \
             patch.object(ui, "install_desktop_profile", side_effect=install), \
+            patch.object(ui, "desktop_sign_in_chosen", return_value=False), \
             patch.object(ui.messagebox, "askyesno", return_value=True) as prompt:
         panel.settings_menu.invoke(ui.SETUP_DESKTOP_LABEL)
         await_event(root, lambda: installed and not panel.syncing_desktop)
