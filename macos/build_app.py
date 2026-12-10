@@ -38,6 +38,9 @@ APP_VERSION = "1.1.5"
 BUILD_VERSION = "24"
 BUNDLE_IDENTIFIER = "com.claudecopilot.local"
 DMG = DIST / f"Claude-Copilot-{APP_VERSION}.dmg"
+DMG_RW = BUILD / "Claude-Copilot-rw.dmg"
+DMG_VOLUME = "Claude Copilot"
+DMG_WINDOW = (660, 400)
 SOURCE_FILES = ("claude_copilot.py", "claude_copilot_desktop.py", "claude_copilot_gui.py", "claude_copilot_token.py")
 ICON_RESOURCE = "ClaudeCopilotLogo.icns"
 INSTALL_PATH = "/Library/Frameworks/Python.framework/"
@@ -184,13 +187,68 @@ def fetch_runtime():
         run("pkgutil", "--expand-full", PYTHON_PKG, EXPANDED)
 
 
+def style_dmg():
+    """Lay out the writable image: background with title, arrow and version, app and Applications icons."""
+    background = BUILD / "dmg-background.png"
+    run("swift", MACOS / "make_dmg_background.swift", background, APP_VERSION)
+    mount = Path("/Volumes") / DMG_VOLUME
+    if mount.exists():
+        run("hdiutil", "detach", "-quiet", "-force", mount)
+    run("hdiutil", "attach", "-quiet", "-readwrite", "-noverify", "-noautoopen", DMG_RW)
+    try:
+        (mount / ".background").mkdir(exist_ok=True)
+        shutil.copy2(background, mount / ".background" / "background.png")
+        script = f'''
+tell application "Finder"
+    tell disk "{DMG_VOLUME}"
+        open
+        delay 2
+        set current view of container window to icon view
+        set toolbar visible of container window to false
+        set statusbar visible of container window to false
+        try
+            set pathbar visible of container window to false
+        end try
+        set the bounds of container window to {{200, 120, 200 + {DMG_WINDOW[0]}, 120 + {DMG_WINDOW[1]} + 28}}
+        set options to the icon view options of container window
+        set arrangement of options to not arranged
+        set icon size of options to 128
+        set text size of options to 13
+        set background picture of options to (POSIX file "{mount / ".background" / "background.png"}" as alias)
+        set position of item "{APP.name}" of container window to {{180, 250}}
+        set position of item "Applications" of container window to {{480, 250}}
+        repeat with hidden_name in {{".background", ".fseventsd", ".DS_Store", ".VolumeIcon.icns"}}
+            try
+                set position of item hidden_name of container window to {{900, 900}}
+            end try
+        end repeat
+        close
+        open
+        update without registering applications
+        delay 2
+        close
+    end tell
+end tell
+'''
+        run("osascript", "-e", script)
+        run("chflags", "hidden", mount / ".background")
+        run("sync")
+    finally:
+        run("hdiutil", "detach", "-quiet", "-force", mount)
+
+
 def package_dmg(identity):
     shortcut = STAGE / "Applications"
     if not shortcut.is_symlink():
         shortcut.symlink_to("/Applications", target_is_directory=True)
     DIST.mkdir(exist_ok=True)
-    run("hdiutil", "create", "-quiet", "-ov", "-volname", "Claude Copilot", "-srcfolder", STAGE,
-        "-format", "UDZO", DMG)
+    DMG.unlink(missing_ok=True)
+    DMG_RW.unlink(missing_ok=True)
+    run("hdiutil", "create", "-quiet", "-ov", "-volname", DMG_VOLUME, "-srcfolder", STAGE,
+        "-format", "UDRW", DMG_RW)
+    style_dmg()
+    run("hdiutil", "convert", "-quiet", DMG_RW, "-format", "UDZO", "-o", DMG)
+    DMG_RW.unlink()
     if identity != "-":
         run("codesign", "--sign", identity, "--timestamp", "--identifier", f"{BUNDLE_IDENTIFIER}.dmg", DMG)
         run("codesign", "--verify", "--strict", DMG)
