@@ -77,6 +77,34 @@ SETTINGS_SIZE = 28
 SETUP_DESKTOP_LABEL = "Set Up Claude Desktop"
 EXPORT_DESKTOP_LABEL = "Export Claude Desktop Configuration"
 RESET_LABEL = "Reset Claude Copilot"
+HELP_LABEL = "Claude Copilot Help"
+HELP_TITLE = "How to Use Claude Copilot"
+HELP_TEXT = (
+    "1. Create a GitHub fine-grained token with the Copilot Requests permission "
+    "(github.com/settings/personal-access-tokens/new → Add permissions → Copilot Requests).\n\n"
+    "2. Paste the token and click Initialize to validate it and load the models.\n\n"
+    "3. Choose a model and reasoning effort, then click Start to run the local gateway.\n\n"
+    "4. Open Settings → Set Up Claude Desktop once. Claude Desktop restarts in third-party "
+    "inference mode and opens Claude Code.\n\n"
+    "5. Keep the gateway running while you use Claude Code. Click Reopen Claude Code to bring it back.\n\n"
+    "If setup fails, use Settings → Export Claude Desktop Configuration and import the file in Claude Desktop "
+    "under Developer → Configure Third-Party Inference, then delete the exported file."
+)
+def app_version():
+    """Return the bundle's version, or the one the build script will stamp when running from source."""
+    here = Path(__file__).resolve().parent
+    try:
+        return plistlib.loads((here.parent / "Info.plist").read_bytes())["CFBundleShortVersionString"]
+    except (OSError, KeyError, plistlib.InvalidFileException):
+        pass
+    try:
+        match = re.search(r'^APP_VERSION = "([^"]+)"', (here.parent / "macos" / "build_app.py").read_text(),
+                          re.M)
+    except OSError:
+        match = None
+    return match.group(1) if match else ""
+
+
 DESKTOP_LINKS = {"setup": "Set Up Claude Desktop", "export": "Export Configuration"}
 
 
@@ -381,6 +409,8 @@ class ControlPanel:
         settings.add_command(label=EXPORT_DESKTOP_LABEL, command=self.export_desktop_profile)
         settings.add_separator()
         settings.add_command(label=RESET_LABEL, command=self.reset)
+        settings.add_separator()
+        settings.add_command(label=HELP_LABEL, command=self.show_help)
         menu.add_cascade(label="Settings", menu=settings)
         root.configure(menu=menu)
         self.settings_menu = settings
@@ -431,8 +461,15 @@ class ControlPanel:
                             capstyle="round", joinstyle="round", tags="feedback-success")
         self.desktop_link = ttk.Button(surface, style="ExportLink.TButton", cursor="hand2")
         self.desktop_link.bind("<Return>", lambda _event: self.desktop_link.invoke())
-        self.note("Initialize to validate and save your GitHub token on this Mac.")
         self.create_gateway_card()
+        version = app_version()
+        # Bottom-aligned with the gateway card, like the version on the installer window.
+        self.version_label = surface.create_text(CONTENT_LEFT, CARD_BOTTOM, fill=DIM, font=(FONT, 9), anchor="sw",
+                                                 text=f"Version {version}" if version else "")
+        self.note("Initialize to validate and save your GitHub token on this Mac.")
+
+    def show_help(self):
+        messagebox.showinfo(HELP_TITLE, HELP_TEXT, parent=self.root)
 
     def create_settings_button(self, surface, images):
         """Put a gear in the top-right corner that opens the menu bar's Settings menu."""
@@ -559,6 +596,7 @@ class ControlPanel:
                               state="normal" if icon else "hidden")
         surface.itemconfigure("feedback-error", state="normal" if error else "hidden")
         surface.itemconfigure("feedback-success", state="normal" if success and not error else "hidden")
+        surface.itemconfigure(self.version_label, state="normal")
         if link is None:
             self.desktop_link.place_forget()
             return
@@ -571,6 +609,10 @@ class ControlPanel:
             self.desktop_link.place(x=link_x, y=top)
         else:
             self.desktop_link.place(x=CONTENT_LEFT + inset, y=bottom + 3)
+            # A link under a wrapped message can reach the version label; the message matters more.
+            version_top = (surface.bbox(self.version_label) or (0, CARD_BOTTOM))[1]
+            if bottom + 3 + self.desktop_link.winfo_reqheight() > version_top:
+                surface.itemconfigure(self.version_label, state="hidden")
 
     def sync_buttons(self):
         available = not self.syncing_desktop and not self.closing

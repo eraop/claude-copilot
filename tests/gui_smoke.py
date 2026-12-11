@@ -492,7 +492,7 @@ def menu_enabled(panel, label):
 
 def check_settings_menu(panel, initialized):
     labels = menu_labels(panel)
-    expected = [ui.RESET_LABEL]
+    expected = [ui.RESET_LABEL, "-", ui.HELP_LABEL]
     if initialized:
         expected = [ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL, "-", *expected]
         for label in (ui.SETUP_DESKTOP_LABEL, ui.EXPORT_DESKTOP_LABEL):
