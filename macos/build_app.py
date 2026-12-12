@@ -42,7 +42,7 @@ DMG_RW = BUILD / "Claude-Copilot-rw.dmg"
 DMG_VOLUME = "Claude Copilot"
 DMG_WINDOW = (660, 400)
 SOURCE_FILES = ("claude_copilot.py", "claude_copilot_desktop.py", "claude_copilot_gui.py", "claude_copilot_token.py")
-ICON_RESOURCE = "ClaudeCopilotLogo.icns"
+ICON_RESOURCE = "ClaudeCopilotGlow.icns"
 INSTALL_PATH = "/Library/Frameworks/Python.framework/"
 SYSTEM_PATHS = ("/usr/lib/", "/System/Library/")
 MACHO = {bytes.fromhex(value) for value in (
@@ -158,7 +158,7 @@ def refresh_app():
     info = CONTENTS / "Info.plist"
     metadata = plistlib.loads(info.read_bytes())
     previous_icon = metadata.get("CFBundleIconFile")
-    if previous_icon in ("ClaudeCopilot.icns", "ClaudeCopilotCopper.icns"):
+    if previous_icon in ("ClaudeCopilot.icns", "ClaudeCopilotCopper.icns", "ClaudeCopilotLogo.icns"):
         (RESOURCES / previous_icon).unlink(missing_ok=True)
     metadata.update(CFBundleShortVersionString=APP_VERSION, CFBundleVersion=BUILD_VERSION,
                     CFBundleIconFile=ICON_RESOURCE, CFBundleDevelopmentRegion="en", CFBundleLocalizations=["en"])
