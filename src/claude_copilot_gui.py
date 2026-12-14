@@ -361,15 +361,18 @@ class ControlPanel:
         self.create_window()
         if apply_window_appearance is not None:
             root.after_idle(apply_window_appearance)
+        saved_token = ""
         try:
             saved_token = token_store.load_token()
             if saved_token:
                 self.token.set(saved_token)
-                self.note("Saved token loaded. Click Initialize to validate it and load models.")
         except (OSError, ValueError):
             self.note("Could not read your saved token. Enter it again to initialize.", True)
         self.token.trace_add("write", self.token_changed)
         self.sync_buttons()
+        if saved_token:
+            # A token saved on this Mac was validated before, so initialize it right away.
+            root.after_idle(self.initialize)
         root.protocol("WM_DELETE_WINDOW", self.close)
         if sys.platform == "darwin":
             root.createcommand("::tk::mac::Quit", self.close)

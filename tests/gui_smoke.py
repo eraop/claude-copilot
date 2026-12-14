@@ -671,11 +671,12 @@ def main():
                     assert models.call_count == 6
 
                 with window() as (root, panel):
-                    await_event(root, lambda: panel.token.get() == PAT)
+                    # A saved token initializes on launch without clicking Initialize.
+                    await_event(root, lambda: panel.token.get() == PAT and panel.start_button.instate(("!disabled",)))
                     check_layout(root, panel)
-                    check_uninitialized(root, panel)
                     assert bool(panel.token_entry.cget("show"))
-                    assert models.call_count == 6
+                    assert models.call_count == 7 and models.call_args.args[0] == PAT
+                    check_gateway_card(panel, "Ready", DEFAULT_MODEL, "Auto")
                     check_reset(root, panel, store, models)
         print("Layout, initialization and token gating, Start colors, cached worker startup, restart prompts, Settings and Reset passed.")
     finally:
